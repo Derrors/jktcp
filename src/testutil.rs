@@ -151,6 +151,45 @@ pub fn peer_ipv6_pkt_from(
     crate::packets::Ipv6Packet::create(PEER_IP, HOST_IP, ProtocolNumber::Tcp, 255, &tcp)
 }
 
+/// An IPv6-wrapped segment from PEER→adapter advertising a specific receive
+/// window — the peer's side of flow control.
+pub fn peer_ipv6_pkt_win(
+    dst_port: u16,
+    seq: u32,
+    ack_num: u32,
+    flags: TcpFlags,
+    window: u16,
+    payload: &[u8],
+) -> Vec<u8> {
+    let tcp = tcp_seg_full(
+        PEER_PORT,
+        dst_port,
+        seq,
+        ack_num,
+        flags,
+        window,
+        &[],
+        payload,
+    );
+    crate::packets::Ipv6Packet::create(PEER_IP, HOST_IP, ProtocolNumber::Tcp, 255, &tcp)
+}
+
+/// A bare ACK from the peer carrying a given window. Used to open and shut the
+/// peer's receive window in flow-control tests.
+pub fn peer_ack_win(dst_port: u16, ack_num: u32, window: u16) -> Vec<u8> {
+    peer_ipv6_pkt_win(
+        dst_port,
+        PEER_DATA_ISN,
+        ack_num,
+        TcpFlags {
+            ack: true,
+            ..Default::default()
+        },
+        window,
+        &[],
+    )
+}
+
 /// Read one complete IPv6 packet the adapter wrote to the transport.
 pub async fn read_pkt(reader: &mut (impl AsyncRead + Unpin)) -> TcpPacket {
     let mut hdr = [0u8; 40];
