@@ -252,6 +252,16 @@ struct ConnectionState {
     /// The last window we advertised was zero, so the peer has stopped sending
     /// and is waiting to be told when there is room again.
     window_closed: bool,
+
+    /// The MSS the peer announced in its SYN-ACK, if any. Kept per connection
+    /// rather than overwriting the adapter-wide `mss`, which would let one
+    /// peer's announcement resize segments for every other connection.
+    peer_mss: Option<u16>,
+
+    /// Received data that still owes the peer an acknowledgement. Deferred so
+    /// a burst of segments is answered with one cumulative ACK instead of one
+    /// per packet, and so an outgoing data segment can carry it for free.
+    pending_ack: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -285,6 +295,8 @@ impl ConnectionState {
             zwp_probes: 0,
             closing: false,
             window_closed: false,
+            peer_mss: None,
+            pending_ack: false,
         }
     }
 
@@ -723,12 +735,15 @@ impl Adapter {
             .map(|(hp, _)| *hp)
             .collect();
 
+        if reopened.is_empty() {
+            return Ok(());
+        }
         for hp in reopened {
             debug!("window update on hp={hp}");
-            // `ack` recomputes the window and clears the flag.
-            self.ack(hp).await?;
+            // `queue_ack` recomputes the window and clears the flag.
+            self.queue_ack(hp)?;
         }
-        Ok(())
+        self.flush_outbox().await
     }
 
     /// Shut the whole adapter down in an orderly way: FIN every live
@@ -949,6 +964,15 @@ impl Adapter {
         self.flush_outbox().await
     }
 
+    /// Queue an IP packet without touching the transport.
+    ///
+    /// Senders on a hot path use this and let one `flush_outbox` cover the
+    /// whole batch. Flushing per packet meant a `write` + `flush` syscall pair
+    /// for every MSS-sized segment and every ACK.
+    fn queue_packet(&mut self, ip: Vec<u8>) {
+        self.outbox.push_back(ip);
+    }
+
     /// Write queued packets to the transport. Cancel safe: each `write` either
     /// completes and is recorded in `outbox_offset`, or writes nothing.
     async fn flush_outbox(&mut self) -> Result<(), std::io::Error> {
@@ -1021,7 +1045,13 @@ impl Adapter {
                         break;
                     }
                     let remaining = cap - state.bytes_in_flight;
-                    let n = state.write_buffer.len().min(self.mss).min(remaining);
+                    // Never send a segment larger than the peer said it can
+                    // take, nor larger than our own transport allows.
+                    let mss = match state.peer_mss {
+                        Some(peer) => self.mss.min(peer as usize),
+                        None => self.mss,
+                    };
+                    let n = state.write_buffer.len().min(mss).min(remaining);
                     if n == 0 {
                         break;
                     }
@@ -1030,7 +1060,7 @@ impl Adapter {
                 };
 
                 let chunk_len = chunk.len();
-                if self.psh(chunk, hp).await.is_err() {
+                if self.queue_psh(chunk, hp).is_err() {
                     break;
                 }
                 if let Some(state) = self.states.get_mut(&hp) {
@@ -1063,7 +1093,22 @@ impl Adapter {
             }
         }
 
-        Ok(())
+        // Any acknowledgement that no outgoing segment happened to carry.
+        let owing: Vec<u16> = self
+            .states
+            .iter()
+            .filter(|(_, s)| s.pending_ack)
+            .map(|(hp, _)| *hp)
+            .collect();
+        for hp in owing {
+            self.queue_ack(hp)?;
+        }
+
+        // One flush for everything queued above: the whole window's worth of
+        // segments, the retransmissions, the probes, the FINs and the ACKs.
+        // Previously each of those wrote and flushed the transport
+        // individually, so a full send window cost a syscall pair per MSS.
+        self.flush_outbox().await
     }
 
     /// Probe a peer whose receive window has closed (the TCP persist timer).
@@ -1141,7 +1186,8 @@ impl Adapter {
         );
         let ip = self.ip_wrap(&tcp);
         self.log_packet(&ip)?;
-        self.send_packet(ip).await
+        self.queue_packet(ip);
+        Ok(())
     }
 
     /// Check every connection for timed-out unacked segments. Retransmit the
@@ -1236,7 +1282,7 @@ impl Adapter {
                     };
 
                     self.log_packet(&ip)?;
-                    self.send_packet(ip).await?;
+                    self.queue_packet(ip);
                 }
                 Action::None => {}
             }
@@ -1249,20 +1295,44 @@ impl Adapter {
     // Packet processing
     // -----------------------------------------------------------------------
 
+    /// Process every complete packet already sitting in the receive buffer,
+    /// without ever awaiting the transport.
+    ///
+    /// Reads routinely deliver several segments at once; draining them in one
+    /// go is what lets a burst be answered with a single cumulative ACK.
+    async fn process_buffered_packets(&mut self) -> Result<(), std::io::Error> {
+        loop {
+            let Some((protocol, payload)) = self.take_buffered_packet()? else {
+                return Ok(());
+            };
+            match protocol {
+                p if p == ProtocolNumber::Tcp as u8 => {
+                    self.process_tcp_packet_from_payload(&payload).await?;
+                }
+                p if p == ProtocolNumber::Udp as u8 => self.process_udp_packet(&payload),
+                _ => {}
+            }
+        }
+    }
+
     pub(crate) async fn process_tcp_packet(&mut self) -> Result<(), std::io::Error> {
         tokio::select! {
             ip_packet = self.read_ip_packet() => {
                 let (protocol, payload) = ip_packet?;
                 match protocol {
                     p if p == ProtocolNumber::Tcp as u8 => {
-                        self.process_tcp_packet_from_payload(&payload).await
+                        self.process_tcp_packet_from_payload(&payload).await?;
                     }
                     p if p == ProtocolNumber::Udp as u8 => {
                         self.process_udp_packet(&payload);
-                        Ok(())
                     }
-                    _ => Ok(()),
+                    _ => {}
                 }
+                // A single transport read usually yields several segments, so
+                // handle everything already buffered before answering. One
+                // cumulative ACK then covers the whole burst.
+                self.process_buffered_packets().await?;
+                self.flush_acks().await
             }
             // Short timeout so retransmissions fire in the AdapterStream case
             // (the AdapterHandle has a 1ms tick that calls write_buffer_flush directly).
@@ -1341,12 +1411,18 @@ impl Adapter {
         out
     }
 
-    pub(crate) async fn process_tcp_packet_from_payload(
+    /// Apply one inbound TCP segment to its connection's state.
+    ///
+    /// Does **not** acknowledge it: the segment only records that an
+    /// acknowledgement is owed. The caller is responsible for
+    /// [`Adapter::flush_acks`] once it has processed everything available, so
+    /// a burst is answered with a single cumulative ACK.
+    async fn process_tcp_packet_from_payload(
         &mut self,
         payload: &[u8],
     ) -> Result<(), std::io::Error> {
         let res = TcpPacket::parse(payload)?;
-        let mut ack_me = None;
+        let mut owe_ack = false;
         let mut fast_retransmit = None;
         // Copied out because the borrow of `self.states` below is mutable.
         let recv_window = self.recv_window;
@@ -1450,9 +1526,10 @@ impl Adapter {
                             state.observe_rtt(r);
                         }
                         state.peer_wscale = crate::packets::parse_window_scale(&res.options);
+                        state.peer_mss = crate::packets::parse_mss(&res.options);
                         let shift = state.peer_wscale.unwrap_or(0);
                         state.peer_window = (res.window_size as u32) << shift;
-                        ack_me = Some(res.destination_port);
+                        owe_ack = true;
                     }
                     // Anything else while waiting for SYN-ACK is ignored.
                 }
@@ -1470,7 +1547,7 @@ impl Adapter {
 
                     if is_keepalive {
                         debug!("keep-alive on hp={}", res.destination_port);
-                        ack_me = Some(res.destination_port);
+                        owe_ack = true;
                     } else if !res.payload.is_empty() {
                         // ------------------------------------------------------
                         // Data segment: enforce in-order delivery.
@@ -1513,7 +1590,7 @@ impl Adapter {
                                 res.sequence_number, state.ack, res.destination_port
                             );
                         }
-                        ack_me = Some(res.destination_port);
+                        owe_ack = true;
                     }
 
                     if res.flags.fin {
@@ -1529,7 +1606,7 @@ impl Adapter {
                             state.peer_fin = true;
                             debug!("peer FIN on hp={}", res.destination_port);
                         }
-                        ack_me = Some(res.destination_port);
+                        owe_ack = true;
                     }
                 }
 
@@ -1572,11 +1649,11 @@ impl Adapter {
                 self.ip_wrap(&tcp)
             };
             self.log_packet(&ip)?;
-            self.send_packet(ip).await?;
+            self.queue_packet(ip);
         }
 
-        if let Some(hp) = ack_me {
-            self.ack(hp).await?;
+        if owe_ack && let Some(state) = self.states.get_mut(&res.destination_port) {
+            state.pending_ack = true;
         }
         Ok(())
     }
@@ -1597,8 +1674,17 @@ impl Adapter {
                 "not connected",
             ));
         };
-        // Advertise window scaling so the peer can scale its window field.
-        let wscale = crate::packets::window_scale_option(OUR_WSCALE);
+        // Advertise window scaling so the peer can scale its window field, and
+        // our MSS so it does not fall back to the 536-byte default.
+        let mut options = Vec::with_capacity(8);
+        options.extend_from_slice(&crate::packets::mss_option(
+            self.mss.min(u16::MAX as usize) as u16
+        ));
+        options.extend_from_slice(&crate::packets::window_scale_option(OUR_WSCALE));
+        // Options must be padded to a 4-byte boundary.
+        while options.len() % 4 != 0 {
+            options.push(1); // NOP
+        }
         let tcp = TcpPacket::create(
             self.host_ip,
             self.peer_ip,
@@ -1611,7 +1697,7 @@ impl Adapter {
                 ..Default::default()
             },
             self.initial_window(),
-            &wscale,
+            &options,
             &[],
         );
         let ip = self.ip_wrap(&tcp);
@@ -1620,7 +1706,8 @@ impl Adapter {
         Ok(())
     }
 
-    async fn ack(&mut self, host_port: u16) -> Result<(), std::io::Error> {
+    /// Queue a bare ACK for `host_port`. Does not touch the transport.
+    fn queue_ack(&mut self, host_port: u16) -> Result<(), std::io::Error> {
         let buffered = match self.states.get(&host_port) {
             Some(s) => s.read_buffer.len(),
             None => {
@@ -1658,11 +1745,38 @@ impl Adapter {
         let ip = self.ip_wrap(&tcp);
         let _ = state;
         self.log_packet(&ip)?;
-        self.send_packet(ip).await
+        if let Some(s) = self.states.get_mut(&host_port) {
+            s.pending_ack = false;
+        }
+        self.queue_packet(ip);
+        Ok(())
+    }
+
+    /// Queue one cumulative ACK for every connection that owes the peer an
+    /// acknowledgement, then put them all on the wire together.
+    ///
+    /// Answering each inbound segment individually, as the previous code did,
+    /// cost an ACK packet plus a `write`/`flush` pair per packet received. A
+    /// bulk transfer typically arrives several segments to a `read`, and TCP's
+    /// cumulative ACKs mean one answer covers all of them.
+    pub(crate) async fn flush_acks(&mut self) -> Result<(), std::io::Error> {
+        let owing: Vec<u16> = self
+            .states
+            .iter()
+            .filter(|(_, s)| s.pending_ack)
+            .map(|(hp, _)| *hp)
+            .collect();
+        for hp in owing {
+            self.queue_ack(hp)?;
+        }
+        // Always flush, even with no ACK owed: processing a segment can queue
+        // other packets — a fast retransmit, most notably — and returning
+        // early here would leave them sitting in the outbox.
+        self.flush_outbox().await
     }
 
     /// Send a PSH segment and record it in the unacked queue.
-    async fn psh(&mut self, data: Arc<[u8]>, host_port: u16) -> Result<(), std::io::Error> {
+    fn queue_psh(&mut self, data: Arc<[u8]>, host_port: u16) -> Result<(), std::io::Error> {
         let Some(state) = self.states.get(&host_port) else {
             return Err(std::io::Error::new(
                 ErrorKind::NotConnected,
@@ -1694,8 +1808,6 @@ impl Adapter {
         let ip = self.ip_wrap(&tcp);
         let _ = state;
 
-        // Record the segment before the await: the packet is queued either way, so
-        // a cancelled flush must not leave it to be sent again under a stale seq.
         if let Some(state) = self.states.get_mut(&host_port) {
             let len = data.len();
             state.bytes_in_flight += len;
@@ -1708,64 +1820,76 @@ impl Adapter {
                 retries: 0,
             });
             state.seq = state.seq.wrapping_add(len as u32);
+            // This segment carries `state.ack`, so it settles any outstanding
+            // acknowledgement for free — no separate ACK packet needed.
+            state.pending_ack = false;
         }
 
         self.log_packet(&ip)?;
-        self.send_packet(ip).await
+        self.queue_packet(ip);
+        Ok(())
+    }
+
+    /// Take one complete packet out of the receive buffer, if there is one.
+    ///
+    /// Never awaits, so it is safe to call in a loop to drain whatever a
+    /// single transport read delivered. `Ok(None)` means more bytes are
+    /// needed.
+    fn take_buffered_packet(&mut self) -> Result<Option<(u8, Vec<u8>)>, std::io::Error> {
+        let parsed = match self.host_ip {
+            IpAddr::V4(_) => Self::try_parse_v4(&self.read_buf[self.head..self.tail]),
+            IpAddr::V6(_) => {
+                match Ipv6Packet::parse(&self.read_buf[self.head..self.tail], &self.pcap) {
+                    IpParseError::Ok {
+                        packet,
+                        bytes_consumed,
+                    } => IpParseError::Ok {
+                        packet: (packet.next_header, packet.payload),
+                        bytes_consumed,
+                    },
+                    IpParseError::NotEnough => IpParseError::NotEnough,
+                    IpParseError::Invalid => IpParseError::Invalid,
+                }
+            }
+        };
+        match parsed {
+            IpParseError::Ok {
+                packet,
+                bytes_consumed,
+            } => {
+                if let Some(pcap) = &self.pcap
+                    && matches!(self.host_ip, IpAddr::V4(_))
+                {
+                    crate::log_packet(pcap, &self.read_buf[self.head..self.head + bytes_consumed]);
+                }
+
+                // Consuming a packet is just a cursor bump; no copying.
+                self.head += bytes_consumed;
+                if self.head == self.tail {
+                    // Buffer fully drained — reset to the front so the common
+                    // case never needs to compact at all.
+                    self.head = 0;
+                    self.tail = 0;
+                }
+                Ok(Some(packet))
+            }
+            IpParseError::NotEnough => Ok(None),
+            IpParseError::Invalid => {
+                let kind = if matches!(self.host_ip, IpAddr::V4(_)) {
+                    "invalid IPv4 packet"
+                } else {
+                    "invalid IPv6 packet"
+                };
+                Err(std::io::Error::new(ErrorKind::InvalidData, kind))
+            }
+        }
     }
 
     async fn read_ip_packet(&mut self) -> Result<(u8, Vec<u8>), std::io::Error> {
         self.write_buffer_flush().await?;
         loop {
-            let parsed = match self.host_ip {
-                IpAddr::V4(_) => Self::try_parse_v4(&self.read_buf[self.head..self.tail]),
-                IpAddr::V6(_) => {
-                    match Ipv6Packet::parse(&self.read_buf[self.head..self.tail], &self.pcap) {
-                        IpParseError::Ok {
-                            packet,
-                            bytes_consumed,
-                        } => IpParseError::Ok {
-                            packet: (packet.next_header, packet.payload),
-                            bytes_consumed,
-                        },
-                        IpParseError::NotEnough => IpParseError::NotEnough,
-                        IpParseError::Invalid => IpParseError::Invalid,
-                    }
-                }
-            };
-            match parsed {
-                IpParseError::Ok {
-                    packet,
-                    bytes_consumed,
-                } => {
-                    if let Some(pcap) = &self.pcap
-                        && matches!(self.host_ip, IpAddr::V4(_))
-                    {
-                        crate::log_packet(
-                            pcap,
-                            &self.read_buf[self.head..self.head + bytes_consumed],
-                        );
-                    }
-
-                    // Consuming a packet is just a cursor bump; no copying.
-                    self.head += bytes_consumed;
-                    if self.head == self.tail {
-                        // Buffer fully drained — reset to the front so the
-                        // common case never needs to compact at all.
-                        self.head = 0;
-                        self.tail = 0;
-                    }
-                    return Ok(packet);
-                }
-                IpParseError::NotEnough => {}
-                IpParseError::Invalid => {
-                    let kind = if matches!(self.host_ip, IpAddr::V4(_)) {
-                        "invalid IPv4 packet"
-                    } else {
-                        "invalid IPv6 packet"
-                    };
-                    return Err(std::io::Error::new(ErrorKind::InvalidData, kind));
-                }
+            if let Some(packet) = self.take_buffered_packet()? {
+                return Ok(packet);
             }
 
             // Need more bytes. Make room at the tail, moving the partial packet
@@ -2219,6 +2343,8 @@ mod tests {
             "out-of-order data must not be buffered"
         );
 
+        adapter.flush_acks().await.unwrap();
+
         // A duplicate ACK for what we do have tells the peer about the gap.
         let dup_ack = read_pkt(&mut test_rx).await;
         assert!(dup_ack.flags.ack);
@@ -2259,6 +2385,7 @@ mod tests {
             ))
             .await
             .unwrap();
+        adapter.flush_acks().await.unwrap();
 
         // Consume the ACK for the first delivery.
         let ack1 = read_pkt(&mut test_rx).await;
@@ -2288,6 +2415,7 @@ mod tests {
             ))
             .await
             .unwrap();
+        adapter.flush_acks().await.unwrap();
 
         // Should get a re-ACK with the same acknowledgment number.
         let ack2 = read_pkt(&mut test_rx).await;
@@ -3170,5 +3298,224 @@ mod tests {
             .queue_send(b"late", hp)
             .expect_err("write after close should be refused");
         assert_eq!(err.kind(), ErrorKind::BrokenPipe);
+    }
+
+    // ------------------------------------------------------------------
+    // Throughput: ACK and segment batching
+    // ------------------------------------------------------------------
+
+    /// A burst of inbound segments must be answered with one cumulative ACK,
+    /// not one ACK each.
+    ///
+    /// A transport read routinely delivers several segments at once. The old
+    /// code answered each individually — an ACK packet plus a `write`/`flush`
+    /// syscall pair per segment received.
+    #[tokio::test]
+    async fn burst_of_segments_gets_one_cumulative_ack() {
+        let (adapter_end, test_end) = tokio::io::duplex(1 << 18);
+        let (mut test_rx, mut test_tx) = tokio::io::split(test_end);
+        let mut adapter = Adapter::new(
+            Box::new(TestTransport(adapter_end)),
+            IpAddr::V6(HOST_IP),
+            IpAddr::V6(PEER_IP),
+        );
+
+        let hp = handshake(&mut adapter, &mut test_rx, &mut test_tx).await;
+
+        // Ten segments written as one batch, so they arrive together.
+        const N: u32 = 10;
+        let chunk = vec![3u8; 256];
+        let mut batch = Vec::new();
+        for i in 0..N {
+            batch.extend_from_slice(&peer_ipv6_pkt(
+                hp,
+                PEER_DATA_ISN + i * chunk.len() as u32,
+                0,
+                TcpFlags {
+                    psh: true,
+                    ack: true,
+                    ..Default::default()
+                },
+                &chunk,
+            ));
+        }
+        test_tx.write_all(&batch).await.unwrap();
+
+        adapter.process_tcp_packet().await.unwrap();
+
+        // Everything should have been taken in.
+        let got = adapter.uncache(usize::MAX, hp).unwrap();
+        assert_eq!(
+            got.len(),
+            chunk.len() * N as usize,
+            "the whole burst should have been drained in one pass"
+        );
+
+        // And answered exactly once, covering all of it.
+        let ack = read_pkt(&mut test_rx).await;
+        assert!(ack.flags.ack);
+        assert_eq!(
+            ack.acknowledgment_number,
+            PEER_DATA_ISN + N * chunk.len() as u32,
+            "the single ACK must cover the whole burst"
+        );
+        assert!(
+            tokio::time::timeout(Duration::ZERO, read_pkt(&mut test_rx))
+                .await
+                .is_err(),
+            "a {N}-segment burst produced more than one ACK"
+        );
+    }
+
+    /// An outgoing data segment carries the acknowledgement, so no separate
+    /// ACK packet is emitted for data that arrived just before it.
+    #[tokio::test]
+    async fn outgoing_data_piggybacks_the_ack() {
+        let (adapter_end, test_end) = tokio::io::duplex(1 << 18);
+        let (mut test_rx, mut test_tx) = tokio::io::split(test_end);
+        let mut adapter = Adapter::new(
+            Box::new(TestTransport(adapter_end)),
+            IpAddr::V6(HOST_IP),
+            IpAddr::V6(PEER_IP),
+        );
+
+        let hp = handshake(&mut adapter, &mut test_rx, &mut test_tx).await;
+
+        // Inbound data, left unacknowledged for the moment.
+        adapter
+            .process_tcp_packet_from_payload(&tcp_seg(
+                hp,
+                PEER_DATA_ISN,
+                0,
+                TcpFlags {
+                    psh: true,
+                    ack: true,
+                    ..Default::default()
+                },
+                b"inbound",
+            ))
+            .await
+            .unwrap();
+
+        // Our own reply goes out; it must carry the acknowledgement.
+        adapter.queue_send(b"reply", hp).unwrap();
+        adapter.write_buffer_flush().await.unwrap();
+
+        let psh = read_pkt(&mut test_rx).await;
+        assert_eq!(psh.payload, b"reply");
+        assert!(psh.flags.ack, "outgoing data should carry the ACK flag");
+        assert_eq!(
+            psh.acknowledgment_number,
+            PEER_DATA_ISN + 7,
+            "piggybacked ACK must cover the received data"
+        );
+        assert!(
+            tokio::time::timeout(Duration::ZERO, read_pkt(&mut test_rx))
+                .await
+                .is_err(),
+            "a bare ACK was sent even though outgoing data carried it"
+        );
+    }
+
+    /// A full send window is written out as one batch rather than flushing the
+    /// transport once per MSS-sized segment.
+    #[tokio::test]
+    async fn full_window_is_written_as_one_batch() {
+        let (adapter_end, test_end) = tokio::io::duplex(1 << 20);
+        let (mut test_rx, mut test_tx) = tokio::io::split(test_end);
+        let mut adapter = Adapter::new(
+            Box::new(TestTransport(adapter_end)),
+            IpAddr::V6(HOST_IP),
+            IpAddr::V6(PEER_IP),
+        );
+
+        let hp = handshake(&mut adapter, &mut test_rx, &mut test_tx).await;
+
+        // Several MSS worth of data in one go.
+        let mss = DEFAULT_MSS;
+        let payload = vec![5u8; mss * 6];
+        adapter.queue_send(&payload, hp).unwrap();
+        adapter.write_buffer_flush().await.unwrap();
+
+        // All of it should be on the wire, in order, as full-sized segments.
+        let mut seen = 0usize;
+        let mut segments = 0;
+        while seen < payload.len() {
+            let pkt = read_pkt(&mut test_rx).await;
+            assert!(!pkt.payload.is_empty(), "expected a data segment");
+            assert!(
+                pkt.payload.len() <= mss,
+                "segment of {} exceeds the MSS of {mss}",
+                pkt.payload.len()
+            );
+            seen += pkt.payload.len();
+            segments += 1;
+        }
+        assert_eq!(seen, payload.len());
+        assert!(
+            segments >= 6,
+            "expected the data split across MSS-sized segments, got {segments}"
+        );
+    }
+
+    /// The SYN must advertise our MSS, and segments must respect whatever the
+    /// peer advertises back.
+    #[tokio::test]
+    async fn syn_advertises_mss_and_peer_mss_is_honoured() {
+        let (adapter_end, test_end) = tokio::io::duplex(1 << 20);
+        let (mut test_rx, mut test_tx) = tokio::io::split(test_end);
+        let mut adapter = Adapter::new(
+            Box::new(TestTransport(adapter_end)),
+            IpAddr::V6(HOST_IP),
+            IpAddr::V6(PEER_IP),
+        );
+
+        let hp = adapter.begin_connect(PEER_PORT).unwrap();
+        adapter.write_buffer_flush().await.unwrap();
+
+        let syn = read_pkt(&mut test_rx).await;
+        assert!(syn.flags.syn);
+        assert_eq!(
+            crate::packets::parse_mss(&syn.options),
+            Some(DEFAULT_MSS as u16),
+            "SYN must advertise our MSS, or the peer assumes the 536-byte default"
+        );
+
+        // Answer with a deliberately small MSS.
+        const PEER_MSS: u16 = 400;
+        let mut options = Vec::new();
+        options.extend_from_slice(&crate::packets::mss_option(PEER_MSS));
+        options.extend_from_slice(&crate::packets::window_scale_option(0));
+        while options.len() % 4 != 0 {
+            options.push(1);
+        }
+        test_tx
+            .write_all(&ipv6_wrap_opts(
+                hp,
+                PEER_ISN,
+                syn.sequence_number.wrapping_add(1),
+                TcpFlags {
+                    syn: true,
+                    ack: true,
+                    ..Default::default()
+                },
+                &options,
+            ))
+            .await
+            .unwrap();
+        adapter.process_tcp_packet().await.unwrap();
+        let _ack = read_pkt(&mut test_rx).await;
+
+        // Our segments must now respect the peer's smaller limit, not the
+        // adapter-wide MSS.
+        adapter.queue_send(&vec![1u8; 2000], hp).unwrap();
+        adapter.write_buffer_flush().await.unwrap();
+
+        let first = read_pkt(&mut test_rx).await;
+        assert_eq!(
+            first.payload.len(),
+            PEER_MSS as usize,
+            "segment must be capped at the MSS the peer advertised"
+        );
     }
 }

@@ -190,6 +190,28 @@ pub fn peer_ack_win(dst_port: u16, ack_num: u32, window: u16) -> Vec<u8> {
     )
 }
 
+/// An IPv6-wrapped, option-carrying segment from PEER→adapter — for testing
+/// the SYN-ACK's MSS and window-scale options.
+pub fn ipv6_wrap_opts(
+    dst_port: u16,
+    seq: u32,
+    ack_num: u32,
+    flags: TcpFlags,
+    options: &[u8],
+) -> Vec<u8> {
+    let tcp = tcp_seg_full(
+        PEER_PORT,
+        dst_port,
+        seq,
+        ack_num,
+        flags,
+        u16::MAX - 1,
+        options,
+        &[],
+    );
+    crate::packets::Ipv6Packet::create(PEER_IP, HOST_IP, ProtocolNumber::Tcp, 255, &tcp)
+}
+
 /// Read one complete IPv6 packet the adapter wrote to the transport.
 pub async fn read_pkt(reader: &mut (impl AsyncRead + Unpin)) -> TcpPacket {
     let mut hdr = [0u8; 40];
