@@ -100,9 +100,12 @@ enum StreamEvent {
 type StreamRecv = mpsc::Receiver<StreamEvent>;
 type StreamSend = mpsc::Sender<StreamEvent>;
 
-/// What a caller gets back once its handshake settles: the local port it was
-/// assigned, plus the channel its reads will come from.
-type ConnectReply = oneshot::Sender<Result<(u16, StreamRecv), std::io::Error>>;
+/// What a caller gets back once its handshake settles: a ready-to-use
+/// [`StreamHandle`]. Constructing it inside the driver guarantees that even if
+/// the caller cancels `connect()` right after the reply is sent, dropping the
+/// oneshot receiver drops the [`StreamHandle`] and enqueues `HandleMessage::Close`
+/// cleanly in FIFO order.
+type ConnectReply = oneshot::Sender<Result<StreamHandle, std::io::Error>>;
 
 enum HandleMessage {
     /// Returns the host port
@@ -144,17 +147,21 @@ enum HandleMessage {
 /// Hand newly received bytes to each connection's reader, and retire the read
 /// side of ones that have ended, telling the reader why.
 ///
+/// Never calls `adapter.begin_close`: a stream's close always arrives as
+/// `HandleMessage::Close` on the driver's command channel, strictly ordered
+/// after every `HandleMessage::Send` the stream already queued. Calling
+/// `begin_close` early when `tx.is_closed()` would race with `write_all` +
+/// immediate `drop(stream)` and silently discard already-accepted writes.
+///
 /// Returns true if the driver must wake when a reader drains its channel:
 /// either a terminal event could not be handed over, or a reader's channel was
 /// full while the adapter still held data for it.
 fn deliver(adapter: &mut crate::adapter::Adapter, handles: &mut HashMap<u16, StreamSend>) -> bool {
     let mut blocked = false;
-    let mut dead = Vec::new();
+    let mut retire_read_only = Vec::new();
     for (&hp, tx) in handles.iter() {
-        // Catch streams whose receiver was dropped (including callers abandoned
-        // right after `connect` returned `Ok`) before doing any work on them.
         if tx.is_closed() {
-            dead.push(hp);
+            retire_read_only.push(hp);
             continue;
         }
         // Hand over only what the channel will take. Whatever is left stays in
@@ -165,12 +172,12 @@ fn deliver(adapter: &mut crate::adapter::Adapter, handles: &mut HashMap<u16, Str
                 Ok(buf) if buf.is_empty() => break,
                 Ok(buf) => {
                     if tx.try_send(StreamEvent::Data(buf)).is_err() {
-                        dead.push(hp);
+                        retire_read_only.push(hp);
                         break;
                     }
                 }
                 Err(_) => {
-                    dead.push(hp);
+                    retire_read_only.push(hp);
                     break;
                 }
             }
@@ -179,16 +186,14 @@ fn deliver(adapter: &mut crate::adapter::Adapter, handles: &mut HashMap<u16, Str
             blocked = true;
         }
     }
-    for hp in dead {
+    for hp in retire_read_only {
         handles.remove(&hp);
-        let _ = adapter.begin_close(hp);
     }
 
     // Terminal conditions travel as values, so a failure can never be
     // mistaken for an EOF. If the channel is momentarily full the handle stays
     // put and is retried as soon as `reader_wake` fires.
-    let mut retire_read_only = Vec::new();
-    let mut close_dead = Vec::new();
+    let mut retire_terminal = Vec::new();
     for (&hp, tx) in handles.iter() {
         let terminal = match adapter.get_status(hp) {
             Ok(ConnectionStatus::Error(kind)) => Some(StreamEvent::Failed(kind)),
@@ -202,22 +207,16 @@ fn deliver(adapter: &mut crate::adapter::Adapter, handles: &mut HashMap<u16, Str
         let Some(event) = terminal else { continue };
         match tx.try_send(event) {
             // Keep adapter state alive on `Eof` (TCP half-close / CLOSE_WAIT:
-            // the local writer may still have unsent or unacked data!) and on
-            // `Failed` (the empty Error state stays until `StreamHandle` drops
-            // so concurrent writes see the real error kind rather than
-            // `NotConnected`).
-            Ok(()) => retire_read_only.push(hp),
-            // Receiver already dropped: nobody owns this stream anymore.
-            Err(mpsc::error::TrySendError::Closed(_)) => close_dead.push(hp),
+            // the local writer may still have unsent or unacked data!), on
+            // `Failed` (so concurrent writes see the real error kind rather
+            // than `NotConnected`), and on `Closed` (so any queued `Send`
+            // ahead of `HandleMessage::Close` still drains in FIFO order).
+            Ok(()) | Err(mpsc::error::TrySendError::Closed(_)) => retire_terminal.push(hp),
             Err(mpsc::error::TrySendError::Full(_)) => blocked = true,
         }
     }
-    for hp in retire_read_only {
+    for hp in retire_terminal {
         handles.remove(&hp);
-    }
-    for hp in close_dead {
-        handles.remove(&hp);
-        let _ = adapter.begin_close(hp);
     }
     blocked
 }
@@ -324,8 +323,6 @@ pub struct AdapterHandle {
     sender: mpsc::UnboundedSender<HandleMessage>,
     host_ip: IpAddr,
     peer_ip: IpAddr,
-    send_window: usize,
-    reader_wake: Arc<Notify>,
 }
 
 impl AdapterHandle {
@@ -333,9 +330,11 @@ impl AdapterHandle {
         let host_ip = adapter.host_ip();
         let peer_ip = adapter.peer_ip();
         let send_window = adapter.send_window();
-        let reader_wake = Arc::new(Notify::new());
-        let driver_wake = Arc::clone(&reader_wake);
+        let driver_wake = Arc::new(Notify::new());
         let (tx, mut rx) = mpsc::unbounded_channel::<HandleMessage>();
+        // Weak sender so holding it inside the driver never keeps `rx` alive
+        // after all `AdapterHandle` and `StreamHandle` values are dropped.
+        let weak_tx = tx.downgrade();
         crate::spawn(async move {
             let mut handles: HashMap<u16, StreamSend> = HashMap::new();
             let mut udp_handles: HashMap<u16, mpsc::UnboundedSender<UdpDatagram>> = HashMap::new();
@@ -343,7 +342,7 @@ impl AdapterHandle {
             let mut pending_sends: HashMap<u16, VecDeque<PendingSend>> = HashMap::new();
             let mut deferred_closes: HashMap<u16, Instant> = HashMap::new();
 
-            loop {
+            'driver: loop {
                 // Drop any connect attempts whose callers cancelled their future
                 // so we stop retransmitting SYNs immediately.
                 let abandoned: Vec<u16> = awaiting_connect
@@ -363,12 +362,38 @@ impl AdapterHandle {
                     };
                     match outcome.result {
                         Ok(()) => {
-                            let (ptx, prx) = mpsc::channel(STREAM_CHANNEL_DEPTH);
-                            if res.send(Ok((outcome.host_port, prx))).is_err() {
-                                trace!("connect on hp={} abandoned by caller", outcome.host_port);
-                                let _ = adapter.begin_close(outcome.host_port);
+                            if let Some(send_channel) = weak_tx.upgrade() {
+                                let (ptx, prx) = mpsc::channel(STREAM_CHANNEL_DEPTH);
+                                let stream = StreamHandle {
+                                    host_port: outcome.host_port,
+                                    recv_channel: Mutex::new(prx),
+                                    send_channel,
+                                    reader_wake: Arc::clone(&driver_wake),
+                                    eof: false,
+                                    closed: false,
+                                    read_buffer: Vec::new(),
+                                    pending_writes: VecDeque::new(),
+                                    pending_write_bytes: 0,
+                                    max_pending_write_bytes: send_window
+                                        .clamp(1, MAX_PENDING_WRITE_BYTES),
+                                };
+                                match res.send(Ok(stream)) {
+                                    Ok(()) => {
+                                        handles.insert(outcome.host_port, ptx);
+                                    }
+                                    Err(returned) => {
+                                        if let Ok(mut s) = returned {
+                                            s.closed = true;
+                                        }
+                                        trace!(
+                                            "connect on hp={} abandoned by caller",
+                                            outcome.host_port
+                                        );
+                                        let _ = adapter.begin_close(outcome.host_port);
+                                    }
+                                }
                             } else {
-                                handles.insert(outcome.host_port, ptx);
+                                let _ = adapter.begin_close(outcome.host_port);
                             }
                         }
                         Err(e) => {
@@ -379,17 +404,15 @@ impl AdapterHandle {
 
                 // Deliver received data BEFORE flushing ACKs/PSH so our
                 // advertised window already reflects drained space and any
-                // reopened window is queued into the same single flush.
+                // reopened window is piggybacked or flushed inside
+                // `write_buffer_flush`.
                 let deliver_blocked = deliver(&mut adapter, &mut handles);
-                if let Err(e) = adapter.queue_window_updates() {
-                    fail_all(&e, &mut handles, &mut awaiting_connect, &mut pending_sends);
-                    break;
-                }
 
                 // Admit waiting writes up to `send_window`, flush outgoing data
-                // (piggybacking owed ACKs), retransmissions, probes, FINs, and
-                // any remaining ACKs in one transport flush. If flushing freed
-                // `write_buffer` space, admit the next waiting writes right away.
+                // (piggybacking owed ACKs and reopened windows), retransmissions,
+                // probes, FINs, and any remaining ACKs in one transport flush.
+                // If flushing freed `write_buffer` space, admit the next waiting
+                // writes right away.
                 drain_pending_sends(&mut adapter, &mut pending_sends, &mut deferred_closes);
                 let mut flush_err = None;
                 loop {
@@ -420,84 +443,106 @@ impl AdapterHandle {
                 tokio::select! {
                     msg = rx.recv() => {
                         match msg {
-                            Some(m) => match m {
-                                HandleMessage::ConnectToPort { target, res } => {
-                                    match adapter.begin_connect(target) {
-                                        Ok(hp) => { awaiting_connect.insert(hp, res); }
-                                        Err(e) => { res.send(Err(e)).ok(); }
+                            Some(first) => {
+                                // Drain a bounded batch of already-queued control/send
+                                // messages so rapid small writes coalesce into one
+                                // `write_buffer_flush()` call.
+                                const MAX_MSG_BATCH: usize = 64;
+                                let mut next = Some(first);
+                                let mut processed = 0usize;
+                                while let Some(m) = next {
+                                    processed += 1;
+                                    let stop_batch = match m {
+                                        HandleMessage::ConnectToPort { target, res } => {
+                                            match adapter.begin_connect(target) {
+                                                Ok(hp) => { awaiting_connect.insert(hp, res); }
+                                                Err(e) => { res.send(Err(e)).ok(); }
+                                            }
+                                            false
+                                        }
+                                        HandleMessage::Close { host_port } => {
+                                            handles.remove(&host_port);
+                                            if pending_sends
+                                                .get(&host_port)
+                                                .is_none_or(|q| q.is_empty())
+                                            {
+                                                let _ = adapter.begin_close(host_port);
+                                            } else {
+                                                deferred_closes
+                                                    .entry(host_port)
+                                                    .or_insert_with(Instant::now);
+                                            }
+                                            false
+                                        }
+                                        HandleMessage::Send {
+                                            host_port,
+                                            data,
+                                            res,
+                                        } => {
+                                            if deferred_closes.contains_key(&host_port) {
+                                                let _ = res.send(Err(std::io::Error::new(
+                                                    std::io::ErrorKind::BrokenPipe,
+                                                    "connection is closing",
+                                                )));
+                                            } else {
+                                                pending_sends
+                                                    .entry(host_port)
+                                                    .or_default()
+                                                    .push_back(PendingSend { data, res });
+                                            }
+                                            false
+                                        }
+                                        HandleMessage::BindUdp { port, res } => {
+                                            let bound = adapter.bind_udp(port);
+                                            let (utx, urx) = mpsc::unbounded_channel();
+                                            udp_handles.insert(bound, utx);
+                                            res.send((bound, urx)).ok();
+                                            false
+                                        }
+                                        HandleMessage::UnbindUdp { port } => {
+                                            udp_handles.remove(&port);
+                                            adapter.unbind_udp(port);
+                                            false
+                                        }
+                                        HandleMessage::SendUdp {
+                                            source_port,
+                                            destination_port,
+                                            data,
+                                            res,
+                                        } => {
+                                            let r = adapter
+                                                .send_udp(source_port, destination_port, &data)
+                                                .await;
+                                            res.send(r).ok();
+                                            true
+                                        }
+                                        #[cfg(feature = "pcap")]
+                                        HandleMessage::Pcap { path, res } => {
+                                            res.send(adapter.pcap(path).await).ok();
+                                            true
+                                        }
+                                        HandleMessage::Die { done } => {
+                                            let err = std::io::Error::new(
+                                                std::io::ErrorKind::BrokenPipe,
+                                                "adapter closed",
+                                            );
+                                            fail_all(
+                                                &err,
+                                                &mut handles,
+                                                &mut awaiting_connect,
+                                                &mut pending_sends,
+                                            );
+                                            let r = adapter.shutdown().await;
+                                            let _ = done.send(r);
+                                            break 'driver;
+                                        }
+                                    };
+                                    if stop_batch || processed >= MAX_MSG_BATCH {
+                                        break;
                                     }
+                                    next = rx.try_recv().ok();
                                 }
-                                HandleMessage::Close { host_port } => {
-                                    handles.remove(&host_port);
-                                    if pending_sends
-                                        .get(&host_port)
-                                        .is_none_or(|q| q.is_empty())
-                                    {
-                                        let _ = adapter.begin_close(host_port);
-                                    } else {
-                                        deferred_closes
-                                            .entry(host_port)
-                                            .or_insert_with(Instant::now);
-                                    }
-                                }
-                                HandleMessage::Send {
-                                    host_port,
-                                    data,
-                                    res,
-                                } => {
-                                    if deferred_closes.contains_key(&host_port) {
-                                        let _ = res.send(Err(std::io::Error::new(
-                                            std::io::ErrorKind::BrokenPipe,
-                                            "connection is closing",
-                                        )));
-                                    } else {
-                                        pending_sends
-                                            .entry(host_port)
-                                            .or_default()
-                                            .push_back(PendingSend { data, res });
-                                    }
-                                }
-                                HandleMessage::BindUdp { port, res } => {
-                                    let bound = adapter.bind_udp(port);
-                                    let (utx, urx) = mpsc::unbounded_channel();
-                                    udp_handles.insert(bound, utx);
-                                    res.send((bound, urx)).ok();
-                                }
-                                HandleMessage::UnbindUdp { port } => {
-                                    udp_handles.remove(&port);
-                                    adapter.unbind_udp(port);
-                                }
-                                HandleMessage::SendUdp {
-                                    source_port,
-                                    destination_port,
-                                    data,
-                                    res,
-                                } => {
-                                    let r = adapter
-                                        .send_udp(source_port, destination_port, &data)
-                                        .await;
-                                    res.send(r).ok();
-                                }
-                                #[cfg(feature = "pcap")]
-                                HandleMessage::Pcap { path, res } => {
-                                    res.send(adapter.pcap(path).await).ok();
-                                }
-                                HandleMessage::Die { done } => {
-                                    let err = std::io::Error::new(
-                                        std::io::ErrorKind::BrokenPipe,
-                                        "adapter closed",
-                                    );
-                                    fail_all(
-                                        &err,
-                                        &mut handles,
-                                        &mut awaiting_connect,
-                                        &mut pending_sends,
-                                    );
-                                    let r = adapter.shutdown().await;
-                                    let _ = done.send(r);
-                                    break;
-                                }
-                            },
+                            }
                             None => {
                                 let err = std::io::Error::new(
                                     std::io::ErrorKind::BrokenPipe,
@@ -546,8 +591,6 @@ impl AdapterHandle {
             sender: tx,
             host_ip,
             peer_ip,
-            send_window,
-            reader_wake,
         }
     }
 
@@ -611,20 +654,7 @@ impl AdapterHandle {
         // flight, so a SYN-ACK arriving at 9s established a connection that no
         // `StreamHandle` owned and nothing ever closed.
         match res_rx.await {
-            Ok(r) => {
-                let (host_port, recv_channel) = r?;
-                Ok(StreamHandle {
-                    host_port,
-                    recv_channel: Mutex::new(recv_channel),
-                    send_channel: self.sender.clone(),
-                    reader_wake: Arc::clone(&self.reader_wake),
-                    eof: false,
-                    read_buffer: Vec::new(),
-                    pending_writes: VecDeque::new(),
-                    pending_write_bytes: 0,
-                    max_pending_write_bytes: self.send_window.clamp(1, MAX_PENDING_WRITE_BYTES),
-                })
-            }
+            Ok(r) => r,
             Err(_) => Err(std::io::Error::new(
                 std::io::ErrorKind::BrokenPipe,
                 "adapter closed",
@@ -699,6 +729,10 @@ pub struct StreamHandle {
     /// transport errored while the channel was full), `poll_read` fails closed
     /// with `BrokenPipe` instead of presenting an error as clean EOF.
     eof: bool,
+    /// Guard against sending `HandleMessage::Close` twice (e.g., explicit
+    /// `close()` followed by `Drop`), which could accidentally close a later
+    /// connection that reused `host_port`.
+    closed: bool,
 
     read_buffer: Vec<u8>,
     pending_writes: VecDeque<(usize, oneshot::Receiver<Result<(), std::io::Error>>)>,
@@ -708,9 +742,12 @@ pub struct StreamHandle {
 
 impl StreamHandle {
     pub fn close(&mut self) {
-        let _ = self.send_channel.send(HandleMessage::Close {
-            host_port: self.host_port,
-        });
+        if !self.closed {
+            self.closed = true;
+            let _ = self.send_channel.send(HandleMessage::Close {
+                host_port: self.host_port,
+            });
+        }
     }
 
     /// Reap completed write acknowledgements in FIFO order and register `cx` on
@@ -829,6 +866,13 @@ impl AsyncWrite for StreamHandle {
             return Poll::Ready(Err(e));
         }
 
+        if self.closed {
+            return Poll::Ready(Err(std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "stream closed",
+            )));
+        }
+
         if buf.is_empty() {
             return Poll::Ready(Ok(0));
         }
@@ -889,9 +933,7 @@ impl AsyncWrite for StreamHandle {
 
 impl Drop for StreamHandle {
     fn drop(&mut self) {
-        let _ = self.send_channel.send(HandleMessage::Close {
-            host_port: self.host_port,
-        });
+        self.close();
     }
 }
 
@@ -1812,5 +1854,114 @@ mod tests {
                 .is_err(),
             "abandoned connect kept retransmitting SYNs after caller dropped"
         );
+    }
+
+    /// `write_all` + immediate `drop(stream)` while inbound packets arrive (or
+    /// while the peer's window is temporarily 0) must deliver all accepted
+    /// writes BEFORE sending FIN: `deliver()` seeing `tx.is_closed()` must
+    /// never race ahead of `rx` and call `begin_close` early.
+    #[tokio::test]
+    async fn write_all_then_immediate_drop_preserves_data_under_concurrent_inbound() {
+        let (adapter_end, device_end) = tokio::io::duplex(1 << 20);
+        let (mut dev_rx, mut dev_tx) = tokio::io::split(device_end);
+        let mut adapter = Adapter::new(
+            Box::new(TestTransport(adapter_end)),
+            IpAddr::V6(HOST_IP),
+            IpAddr::V6(PEER_IP),
+        );
+        adapter.set_send_window(4096);
+        let mut handle = adapter.to_async_handle();
+
+        let connecting = tokio::spawn(async move {
+            let s = handle.connect(PEER_PORT).await;
+            (handle, s)
+        });
+        let syn = read_pkt(&mut dev_rx).await;
+        let hp = syn.source_port;
+        let initial_seq = syn.sequence_number.wrapping_add(1);
+        dev_tx
+            .write_all(&peer_ipv6_pkt_win(
+                hp,
+                PEER_ISN,
+                initial_seq,
+                TcpFlags {
+                    syn: true,
+                    ack: true,
+                    ..Default::default()
+                },
+                0, // peer starts with 0 window so queued writes stay pending
+                &[],
+            ))
+            .await
+            .unwrap();
+        let (_handle, stream) = connecting.await.unwrap();
+        let mut stream = stream.expect("connect failed");
+        let _ack = read_pkt(&mut dev_rx).await;
+
+        // Write a payload and immediately drop `stream` without calling flush:
+        // `recv_channel` drops synchronously (making `tx.is_closed() == true`)
+        // while `HandleMessage::Send` and `HandleMessage::Close` sit in `rx`.
+        let payload = vec![0x42u8; 3000];
+        stream.write_all(&payload).await.unwrap();
+        drop(stream);
+
+        // Immediately inject an inbound packet so `process_incoming()` +
+        // `deliver()` can run against the closed `tx`, while keeping window=0
+        // briefly before reopening it.
+        dev_tx
+            .write_all(&peer_ipv6_pkt_win(
+                hp,
+                PEER_DATA_ISN,
+                initial_seq,
+                TcpFlags {
+                    psh: true,
+                    ack: true,
+                    ..Default::default()
+                },
+                0,
+                b"ping",
+            ))
+            .await
+            .unwrap();
+        // Give the driver a turn to process the inbound packet.
+        tokio::time::sleep(Duration::from_millis(20)).await;
+
+        // Now open the peer's receive window and verify all 3000 bytes arrive
+        // before FIN.
+        dev_tx
+            .write_all(&peer_ack_win(hp, initial_seq, u16::MAX - 1))
+            .await
+            .unwrap();
+
+        let mut received = Vec::new();
+        let mut next_seq = initial_seq;
+        let mut saw_fin = false;
+        for _ in 0..32 {
+            let pkt = tokio::time::timeout(Duration::from_secs(3), read_pkt(&mut dev_rx))
+                .await
+                .expect("timed out waiting for data/FIN after write_all + drop");
+            if !pkt.payload.is_empty() && pkt.sequence_number == next_seq {
+                received.extend_from_slice(&pkt.payload);
+                next_seq = next_seq.wrapping_add(pkt.payload.len() as u32);
+                dev_tx
+                    .write_all(&peer_ack_win(hp, next_seq, u16::MAX - 1))
+                    .await
+                    .unwrap();
+            }
+            if pkt.flags.fin {
+                assert_eq!(
+                    received.len(),
+                    payload.len(),
+                    "FIN arrived before all accepted write_all bytes were transmitted"
+                );
+                saw_fin = true;
+                break;
+            }
+        }
+        assert!(
+            saw_fin,
+            "expected orderly FIN after draining written payload"
+        );
+        assert_eq!(received, payload);
     }
 }

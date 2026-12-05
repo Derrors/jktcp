@@ -171,7 +171,7 @@ impl PendingConnect {
         }
     }
 
-    /// Back-off before the next SYN retransmission: 200ms, 400ms, 800ms, …
+    /// Back-off before the next SYN retransmission: 250ms, 500ms, 1s, …
     ///
     /// A connect has no RTT measurement yet, so this ladder starts from
     /// [`INITIAL_SYN_RTO`] rather than the connection's estimated RTO.
@@ -306,14 +306,16 @@ impl ConnectionState {
 
     /// Drop all outbound queues and timer state once the connection has failed
     /// (RST or retransmit timeout) so nothing further is sent or kept alive.
+    ///
+    /// Deliberately preserves `closing` / `closing_since` so a connection that
+    /// was already closing when it failed is still recognized as closing and
+    /// immediately reaped instead of leaking its port/state forever.
     fn clear_buffers_on_error(&mut self) {
         self.unacked.clear();
         self.bytes_in_flight = 0;
         self.write_buffer.clear();
         self.pending_ack = false;
         self.clear_persist();
-        self.closing = false;
-        self.closing_since = None;
     }
 
     /// True once the peer has half-closed *and* everything they sent has been
@@ -813,9 +815,10 @@ impl Adapter {
     /// Queue window-update ACKs for any peer we previously stalled on a zero
     /// window once enough buffer space has opened up (Clark's SWS hysteresis).
     ///
-    /// Synchronous so the driver loop can batch window updates into the same
-    /// `flush_outbox()` call as outgoing data and ACKs.
-    pub(crate) fn queue_window_updates(&mut self) -> Result<(), std::io::Error> {
+    /// Called from [`Self::write_buffer_flush`] after `queue_psh` (so outgoing
+    /// data piggybacks the reopened window instead of emitting a bare ACK first)
+    /// and before `owing` ACKs (so only one ACK is emitted).
+    fn queue_window_updates(&mut self) -> Result<(), std::io::Error> {
         let reopened: Vec<u16> = self
             .states
             .iter()
@@ -1271,6 +1274,12 @@ impl Adapter {
             self.queue_fin(hp)?;
         }
 
+        // Reopen any stalled zero receive window once enough buffer space has
+        // freed up. Running this after `queue_psh` lets outgoing data piggyback
+        // the reopened window (clearing `window_closed`), and running it before
+        // `owing` prevents emitting two bare ACKs.
+        self.queue_window_updates()?;
+
         // Any acknowledgement that no outgoing segment happened to carry
         // (only for live `Connected` streams; errored/reset streams never ACK).
         let owing: Vec<u16> = self
@@ -1440,9 +1449,15 @@ impl Adapter {
             match action {
                 Action::Kill => {
                     warn!("hp={hp} unacknowledged for {RETRANSMIT_BUDGET:?}; closing");
-                    if let Some(state) = self.states.get_mut(&hp) {
+                    let drop_now = if let Some(state) = self.states.get_mut(&hp) {
                         state.status = ConnectionStatus::Error(ErrorKind::TimedOut);
                         state.clear_buffers_on_error();
+                        state.closing
+                    } else {
+                        false
+                    };
+                    if drop_now {
+                        self.states.remove(&hp);
                     }
                 }
                 Action::Retransmit { seq, data } => {
@@ -1544,6 +1559,7 @@ impl Adapter {
     /// timer fallback for the single-task [`crate::stream::AdapterStream`]
     /// path.
     pub(crate) async fn process_tcp_packet(&mut self) -> Result<(), std::io::Error> {
+        self.write_buffer_flush().await?;
         let fallback_wait = match self.next_deadline() {
             Some(d) => d
                 .saturating_duration_since(Instant::now())
@@ -1653,6 +1669,8 @@ impl Adapter {
             .filter(|p| p.retries == 0)
             .map(|p| p.started.elapsed());
 
+        let mut saw_rst = false;
+        let mut drop_closed_rst = false;
         if let Some(state) = self.states.get_mut(&res.destination_port) {
             // 5-tuple check: ignore segments whose source port does not match
             // the peer port this connection was opened to.
@@ -1676,9 +1694,18 @@ impl Adapter {
                     ConnectionStatus::Error(ErrorKind::ConnectionReset)
                 };
                 state.clear_buffers_on_error();
-                return Ok(());
+                drop_closed_rst = state.closing;
+                saw_rst = true;
             }
+        }
+        if saw_rst {
+            if drop_closed_rst {
+                self.states.remove(&res.destination_port);
+            }
+            return Ok(());
+        }
 
+        if let Some(state) = self.states.get_mut(&res.destination_port) {
             let old_peer_window = state.peer_window;
             let new_peer_window = if !res.flags.syn {
                 let shift = state.peer_wscale.unwrap_or(0);
@@ -1812,8 +1839,10 @@ impl Adapter {
                         }
                         state.peer_wscale = crate::packets::parse_window_scale(&res.options);
                         state.peer_mss = crate::packets::parse_mss(&res.options);
-                        let shift = state.peer_wscale.unwrap_or(0);
-                        state.peer_window = (res.window_size as u32) << shift;
+                        // RFC 7323 §2.2: the window field in SYN and SYN-ACK
+                        // segments is never shifted; scaling applies starting
+                        // with subsequent non-SYN segments.
+                        state.peer_window = res.window_size as u32;
                         owe_ack = true;
                     }
                     // Anything else while waiting for SYN-ACK is ignored.
@@ -2178,7 +2207,6 @@ impl Adapter {
     }
 
     async fn read_ip_packet(&mut self) -> Result<(u8, Vec<u8>), std::io::Error> {
-        self.write_buffer_flush().await?;
         loop {
             if let Some(packet) = self.take_buffered_packet()? {
                 return Ok(packet);
@@ -2538,15 +2566,17 @@ mod tests {
         adapter.set_send_window(1 << 20); // effectively unlimited from our side.
 
         let peer_wscale = 4u8;
-        let peer_raw_window = 2u16; // scaled: 2 << 4 = 32 bytes.
+        let syn_ack_window = 10u16; // RFC 7323 §2.2: unscaled on SYN-ACK (= 10 bytes).
+        let peer_raw_window = 2u16; // scaled on subsequent non-SYN ACKs: 2 << 4 = 32 bytes.
 
         // Drive connect() while we manually act as the peer.
-        let (hp_result, peer_hp) = tokio::join!(adapter.connect(PEER_PORT), async {
+        let (hp_result, (peer_hp, initial_seq)) = tokio::join!(adapter.connect(PEER_PORT), async {
             let syn = read_pkt(&mut test_rx).await;
             assert!(syn.flags.syn);
             let hp = syn.source_port;
+            let initial_seq = syn.sequence_number.wrapping_add(1);
 
-            // SYN-ACK with WSopt and a tiny scaled window.
+            // SYN-ACK with WSopt and a small unscaled window.
             let wscale_opt = crate::packets::window_scale_option(peer_wscale);
             let tcp = TcpPacket::create(
                 IpAddr::V6(PEER_IP),
@@ -2554,13 +2584,13 @@ mod tests {
                 PEER_PORT,
                 hp,
                 PEER_ISN,
-                syn.sequence_number.wrapping_add(1),
+                initial_seq,
                 TcpFlags {
                     syn: true,
                     ack: true,
                     ..Default::default()
                 },
-                peer_raw_window,
+                syn_ack_window,
                 &wscale_opt,
                 &[],
             );
@@ -2575,17 +2605,55 @@ mod tests {
 
             // Consume the adapter's ACK.
             let _ack = read_pkt(&mut test_rx).await;
-            hp
+            (hp, initial_seq)
         });
         let hp = hp_result.expect("connect failed");
         assert_eq!(hp, peer_hp);
 
-        // Try to send 100 bytes. With peer_window=32 and mss=10, we expect
-        // 3 full segments (30 bytes) plus one short segment (2 bytes) = 32
-        // bytes on the wire; the remaining 68 bytes must be held.
+        // 1) Immediately after SYN-ACK, the window must be UNSCALED (10 bytes,
+        // NOT 10 << 4 = 160 bytes) per RFC 7323 §2.2.
         adapter.queue_send(&[b'a'; 100], hp).unwrap();
         adapter.write_buffer_flush().await.unwrap();
 
+        let first = read_pkt(&mut test_rx).await;
+        assert_eq!(
+            first.payload.len(),
+            syn_ack_window as usize,
+            "SYN-ACK window must not be shifted by peer_wscale"
+        );
+        let blocked = tokio::time::timeout(Duration::from_millis(10), read_pkt(&mut test_rx)).await;
+        assert!(
+            blocked.is_err(),
+            "must hold remaining bytes beyond unscaled SYN-ACK window"
+        );
+
+        // 2) Now ACK those 10 bytes in a non-SYN segment with raw window=2.
+        // Scaling kicks in here: 2 << 4 = 32 bytes.
+        let ack_next = initial_seq.wrapping_add(10);
+        let tcp = TcpPacket::create(
+            IpAddr::V6(PEER_IP),
+            IpAddr::V6(HOST_IP),
+            PEER_PORT,
+            hp,
+            PEER_DATA_ISN,
+            ack_next,
+            TcpFlags {
+                ack: true,
+                ..Default::default()
+            },
+            peer_raw_window,
+            &[],
+            &[],
+        );
+        let ip =
+            crate::packets::Ipv6Packet::create(PEER_IP, HOST_IP, ProtocolNumber::Tcp, 255, &tcp);
+        test_tx.write_all(&ip).await.unwrap();
+        adapter.process_tcp_packet().await.unwrap();
+        adapter.write_buffer_flush().await.unwrap();
+
+        // With scaled peer_window=32 and mss=10, we expect 3 full segments (30
+        // bytes) plus one short segment (2 bytes) = 32 bytes on the wire; the
+        // remaining 58 bytes must be held.
         let mut sent = 0;
         while sent < 32 {
             let p = read_pkt(&mut test_rx).await;
@@ -4410,5 +4478,155 @@ mod tests {
                 "duplicate FIN must keep ack at FIN + 1"
             );
         }
+    }
+
+    /// Closing connection encountering peer RST or retransmit-budget expiry
+    /// (`Action::Kill`) must be reaped immediately instead of having `closing`
+    /// cleared and leaking its port/state forever.
+    #[tokio::test]
+    async fn closing_connection_reaped_on_rst_and_retransmit_kill() {
+        // 1) Closing connection hits peer RST while unacked data is in flight.
+        {
+            let (adapter_end, test_end) = tokio::io::duplex(1 << 18);
+            let (mut test_rx, mut test_tx) = tokio::io::split(test_end);
+            let mut adapter = Adapter::new(
+                Box::new(TestTransport(adapter_end)),
+                IpAddr::V6(HOST_IP),
+                IpAddr::V6(PEER_IP),
+            );
+            let hp = handshake(&mut adapter, &mut test_rx, &mut test_tx).await;
+            adapter.queue_send(b"pending", hp).unwrap();
+            adapter.write_buffer_flush().await.unwrap();
+            let psh = read_pkt(&mut test_rx).await;
+            assert_eq!(psh.payload, b"pending");
+
+            adapter.begin_close(hp).unwrap();
+            assert!(adapter.states[&hp].closing);
+
+            test_tx
+                .write_all(&peer_ipv6_pkt(
+                    hp,
+                    PEER_DATA_ISN,
+                    psh.sequence_number,
+                    TcpFlags {
+                        rst: true,
+                        ..Default::default()
+                    },
+                    &[],
+                ))
+                .await
+                .unwrap();
+            adapter.process_tcp_packet().await.unwrap();
+            assert!(
+                !adapter.states.contains_key(&hp),
+                "closing state leaked after peer RST"
+            );
+        }
+
+        // 2) Closing connection hits retransmit budget expiry (Action::Kill).
+        {
+            let (adapter_end, test_end) = tokio::io::duplex(1 << 18);
+            let (mut test_rx, mut test_tx) = tokio::io::split(test_end);
+            let mut adapter = Adapter::new(
+                Box::new(TestTransport(adapter_end)),
+                IpAddr::V6(HOST_IP),
+                IpAddr::V6(PEER_IP),
+            );
+            let hp = handshake(&mut adapter, &mut test_rx, &mut test_tx).await;
+            adapter.queue_send(b"doomed", hp).unwrap();
+            adapter.write_buffer_flush().await.unwrap();
+            let _psh = read_pkt(&mut test_rx).await;
+
+            adapter.begin_close(hp).unwrap();
+            assert!(adapter.states[&hp].closing);
+
+            // Age `first_sent_at` past RETRANSMIT_BUDGET so `check_retransmissions`
+            // triggers `Action::Kill`.
+            let expired = Instant::now() - RETRANSMIT_BUDGET - Duration::from_secs(1);
+            adapter.states.get_mut(&hp).unwrap().unacked[0].first_sent_at = expired;
+            adapter.write_buffer_flush().await.unwrap();
+            assert!(
+                !adapter.states.contains_key(&hp),
+                "closing state leaked after Action::Kill"
+            );
+        }
+    }
+
+    /// Reopening a zero receive window via `write_buffer_flush` works both on
+    /// the single-task `uncache` + `process_tcp_packet` path (no silent stall)
+    /// and piggybacks onto outgoing PSH data without emitting a redundant bare
+    /// ACK ahead of the PSH.
+    #[tokio::test]
+    async fn window_reopen_in_write_buffer_flush_piggybacks_and_unstalls_single_task() {
+        let (adapter_end, test_end) = tokio::io::duplex(1 << 18);
+        let (mut test_rx, mut test_tx) = tokio::io::split(test_end);
+        let mut adapter = Adapter::new(
+            Box::new(TestTransport(adapter_end)),
+            IpAddr::V6(HOST_IP),
+            IpAddr::V6(PEER_IP),
+        );
+        adapter.set_recv_window(16 * 1024);
+        let (hp_res, (peer_hp, initial_seq)) = tokio::join!(adapter.connect(PEER_PORT), async {
+            let syn = read_pkt(&mut test_rx).await;
+            let hp = syn.source_port;
+            let init_seq = syn.sequence_number.wrapping_add(1);
+            test_tx
+                .write_all(&peer_ipv6_pkt(
+                    hp,
+                    PEER_ISN,
+                    init_seq,
+                    TcpFlags {
+                        syn: true,
+                        ack: true,
+                        ..Default::default()
+                    },
+                    &[],
+                ))
+                .await
+                .unwrap();
+            let _ack = read_pkt(&mut test_rx).await;
+            (hp, init_seq)
+        });
+        let hp = hp_res.unwrap();
+        assert_eq!(hp, peer_hp);
+
+        // Fill recv_window to advertise window=0.
+        let chunk = vec![0xabu8; 16 * 1024];
+        test_tx
+            .write_all(&peer_ipv6_pkt(
+                hp,
+                PEER_DATA_ISN,
+                initial_seq,
+                TcpFlags {
+                    psh: true,
+                    ack: true,
+                    ..Default::default()
+                },
+                &chunk,
+            ))
+            .await
+            .unwrap();
+        adapter.process_tcp_packet().await.unwrap();
+        let zero_ack = read_pkt(&mut test_rx).await;
+        assert_eq!(zero_ack.window_size, 0);
+        assert!(adapter.states[&hp].window_closed);
+
+        // Drain via `uncache` (as `AdapterStream::poll_read` does) AND queue
+        // outbound data. `write_buffer_flush` must emit a single PSH+ACK carrying
+        // the reopened window, NOT a bare ACK before the PSH.
+        let drained = adapter.uncache(16 * 1024, hp).unwrap();
+        assert_eq!(drained.len(), 16 * 1024);
+        adapter.queue_send(b"reply", hp).unwrap();
+        adapter.write_buffer_flush().await.unwrap();
+
+        let pkt = read_pkt(&mut test_rx).await;
+        assert_eq!(pkt.payload, b"reply");
+        assert!(pkt.window_size > 0, "PSH should carry reopened window");
+        assert!(
+            tokio::time::timeout(Duration::from_millis(30), read_pkt(&mut test_rx))
+                .await
+                .is_err(),
+            "must not emit an extra bare window-update ACK after piggybacked PSH"
+        );
     }
 }
