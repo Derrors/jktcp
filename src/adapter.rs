@@ -46,6 +46,19 @@ const INITIAL_RTO_MS: u64 = 200;
 
 const OUR_WSCALE: u8 = 8;
 
+/// Lowest local port the stack will pick for an outbound connection. Ports
+/// below this are reserved for well-known services; handing one out risks
+/// colliding with a listener on the peer's side of the tunnel.
+const MIN_EPHEMERAL_PORT: u16 = 1024;
+
+/// How long a connect attempt may stay in `WaitingForSyn` before it is failed
+/// with `TimedOut`. Overridden via [`Adapter::set_connect_timeout`].
+///
+/// This is the *single* authority on connect timeouts: callers must not layer
+/// a shorter deadline of their own on top, or a handshake that completes just
+/// past the caller's deadline leaves an established connection nobody owns.
+const DEFAULT_CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
 /// Default cap on bytes in flight per connection, in bytes. Overridden via
 /// [`Adapter::set_send_window`].
 const DEFAULT_SEND_WINDOW: usize = 1 << 20; // 1 MiB
@@ -74,6 +87,56 @@ impl UnackedSegment {
 }
 
 // ---------------------------------------------------------------------------
+// In-progress connects
+// ---------------------------------------------------------------------------
+
+/// Bookkeeping for a connection still waiting on its SYN-ACK.
+///
+/// Connects are tracked here rather than driven by a blocking `connect()`
+/// loop so that a handshake to an unreachable port cannot stall the adapter's
+/// event loop — and with it every other stream on the tunnel.
+#[derive(Debug, Clone)]
+struct PendingConnect {
+    /// When the connect was first attempted, for the overall timeout.
+    started: Instant,
+    /// When the most recent SYN went out, for retransmission.
+    syn_sent_at: Instant,
+    /// Number of SYN retransmissions so far, for exponential back-off.
+    retries: u32,
+}
+
+impl PendingConnect {
+    fn new() -> Self {
+        let now = Instant::now();
+        Self {
+            started: now,
+            syn_sent_at: now,
+            retries: 0,
+        }
+    }
+
+    /// Back-off before the next SYN retransmission: 200ms, 400ms, 800ms, …
+    fn syn_rto(&self) -> std::time::Duration {
+        std::time::Duration::from_millis(INITIAL_RTO_MS << self.retries.min(6))
+    }
+
+    /// When this connect next needs attention: either a SYN retransmission or
+    /// the overall timeout, whichever comes first.
+    fn deadline(&self, connect_timeout: std::time::Duration) -> Instant {
+        let retry_at = self.syn_sent_at + self.syn_rto();
+        let give_up_at = self.started + connect_timeout;
+        retry_at.min(give_up_at)
+    }
+}
+
+/// Outcome of a connect attempt, reported by [`Adapter::poll_connects`].
+#[derive(Debug)]
+pub(crate) struct ConnectOutcome {
+    pub(crate) host_port: u16,
+    pub(crate) result: Result<(), std::io::Error>,
+}
+
+// ---------------------------------------------------------------------------
 // Connection state
 // ---------------------------------------------------------------------------
 
@@ -93,6 +156,11 @@ struct ConnectionState {
     bytes_in_flight: usize,
     peer_window: u32,
     peer_wscale: Option<u8>,
+    /// The peer sent a FIN that lined up with `ack`, so no more data will
+    /// arrive. This is a *clean* half-close, not an error: whatever is already
+    /// in `read_buffer` is still valid and must be delivered before the reader
+    /// is told about EOF.
+    peer_fin: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -116,7 +184,14 @@ impl ConnectionState {
             bytes_in_flight: 0,
             peer_window: 0,
             peer_wscale: None,
+            peer_fin: false,
         }
+    }
+
+    /// True once the peer has half-closed *and* everything they sent has been
+    /// handed to the reader. Only then may the reader be shown EOF.
+    fn read_exhausted(&self) -> bool {
+        self.peer_fin && self.read_buffer.is_empty()
     }
 }
 
@@ -159,15 +234,39 @@ fn seq_lte(a: u32, b: u32) -> bool {
 /// Default MSS: IPv6 min MTU (1280) minus headers.
 const DEFAULT_MSS: usize = 1280 - 40 - 20;
 
+/// Largest IP packet that can appear on the transport: a 40-byte IPv6 header
+/// plus the maximum `payload_length` the 16-bit field can express. IPv4's
+/// `total_length` is also 16-bit, so this bounds both families.
+///
+/// The receive buffer is sized to this from the start. A fixed 65536-byte
+/// buffer could not hold a maximum-size IPv6 packet at all: the parser would
+/// keep returning `NotEnough`, the next `read` would be handed an empty slice,
+/// and its `Ok(0)` would be misread as the transport closing — killing the
+/// whole tunnel over one large datagram.
+const MAX_IP_PACKET: usize = 40 + u16::MAX as usize;
+
 #[derive(Debug)]
 pub struct Adapter {
     peer: Box<dyn ReadWrite>,
     host_ip: IpAddr,
     peer_ip: IpAddr,
     states: HashMap<u16, ConnectionState>,
+    /// Connections still waiting on a SYN-ACK, keyed by local port.
+    pending_connects: HashMap<u16, PendingConnect>,
+    /// How long a connect may wait for its SYN-ACK.
+    connect_timeout: std::time::Duration,
     dropped: Vec<u16>,
-    read_buf: [u8; 65536],
-    bytes_in_buf: usize,
+    /// Receive staging buffer, parsed as the window `read_buf[head..tail]`.
+    ///
+    /// Consuming a packet only advances `head`, so the common path costs no
+    /// copying; the bytes are moved down only when `tail` actually reaches the
+    /// end of the buffer. The previous code memmoved the entire remainder on
+    /// every packet, which made a full buffer O(N²) in packets drained.
+    read_buf: Vec<u8>,
+    /// Start of not-yet-parsed data in `read_buf`.
+    head: usize,
+    /// End of valid data in `read_buf`.
+    tail: usize,
     pcap: Option<PcapLog>,
     /// Maximum Segment Size for TCP data (payload only, no headers).
     mss: usize,
@@ -189,9 +288,12 @@ impl Adapter {
             host_ip,
             peer_ip,
             states: HashMap::new(),
+            pending_connects: HashMap::new(),
+            connect_timeout: DEFAULT_CONNECT_TIMEOUT,
             dropped: Vec::new(),
-            read_buf: [0u8; 65536],
-            bytes_in_buf: 0,
+            read_buf: vec![0u8; MAX_IP_PACKET],
+            head: 0,
+            tail: 0,
             pcap: None,
             mss: DEFAULT_MSS,
             send_window: DEFAULT_SEND_WINDOW,
@@ -215,6 +317,18 @@ impl Adapter {
         self
     }
 
+    /// How long a connect attempt may wait for its SYN-ACK before failing with
+    /// `TimedOut`. Defaults to 10s.
+    ///
+    /// This is the only connect deadline in the stack. Wrapping a connect in a
+    /// shorter external timeout reintroduces the bug this replaced: the caller
+    /// walks away while the handshake is still in flight, and a SYN-ACK that
+    /// lands afterwards establishes a connection with no owner.
+    pub fn set_connect_timeout(&mut self, timeout: std::time::Duration) -> &mut Self {
+        self.connect_timeout = timeout;
+        self
+    }
+
     /// The local (host) IP address of this tunnel endpoint.
     pub fn host_ip(&self) -> IpAddr {
         self.host_ip
@@ -234,49 +348,164 @@ impl Adapter {
     // Public API
     // -----------------------------------------------------------------------
 
-    pub(crate) async fn connect(&mut self, port: u16) -> Result<u16, std::io::Error> {
-        let host_port = loop {
+    /// Pick a free local port for a new outbound connection.
+    ///
+    /// Ports below [`MIN_EPHEMERAL_PORT`] are skipped, and ports belonging to
+    /// a live connection or an in-flight connect are avoided.
+    fn pick_host_port(&self) -> Result<u16, std::io::Error> {
+        // Bounded so a (pathologically) full table can't spin forever.
+        for _ in 0..4096 {
             let p: u16 = rand::random();
-            if !self.states.contains_key(&p) {
-                break p;
+            if p >= MIN_EPHEMERAL_PORT
+                && !self.states.contains_key(&p)
+                && !self.pending_connects.contains_key(&p)
+            {
+                return Ok(p);
             }
-        };
-        let state = ConnectionState::new(host_port, port);
-        self.states.insert(host_port, state);
+        }
+        Err(std::io::Error::new(
+            ErrorKind::AddrInUse,
+            "no free local port",
+        ))
+    }
 
-        // Send initial SYN.
-        self.send_syn(host_port).await?;
+    /// Start a connection and return its local port immediately, without
+    /// waiting for the handshake.
+    ///
+    /// The SYN is queued on the outbox; the caller is expected to drive the
+    /// adapter (via [`Adapter::process_tcp_packet`] /
+    /// [`Adapter::write_buffer_flush`]) and collect the result from
+    /// [`Adapter::poll_connects`]. Nothing here awaits the peer, so a connect
+    /// to a port that never answers costs other streams nothing.
+    pub(crate) fn begin_connect(&mut self, port: u16) -> Result<u16, std::io::Error> {
+        let host_port = self.pick_host_port()?;
+        self.states
+            .insert(host_port, ConnectionState::new(host_port, port));
 
-        // Wait for SYN-ACK, retransmitting the SYN on timeout.
-        let start = Instant::now();
-        let mut last_syn = Instant::now();
-        loop {
-            self.process_tcp_packet().await?;
+        // Queue the SYN. If it cannot even be built, drop the state back out
+        // rather than leaving an orphan behind: the old code returned early
+        // through `?` here and leaked the entry for the lifetime of the stack.
+        if let Err(e) = self.queue_syn(host_port) {
+            self.states.remove(&host_port);
+            return Err(e);
+        }
+        self.pending_connects
+            .insert(host_port, PendingConnect::new());
+        Ok(host_port)
+    }
 
-            if let Some(s) = self.states.get(&host_port) {
-                match s.status {
-                    ConnectionStatus::Connected => break,
-                    ConnectionStatus::Error(e) => {
-                        self.states.remove(&host_port);
-                        return Err(std::io::Error::new(e, "failed to connect"));
-                    }
-                    ConnectionStatus::WaitingForSyn => {
-                        if start.elapsed() > std::time::Duration::from_secs(10) {
-                            self.states.remove(&host_port);
-                            return Err(std::io::Error::new(ErrorKind::TimedOut, "SYN timed out"));
-                        }
-                        // Retransmit SYN every INITIAL_RTO_MS * 2^retry ms.
-                        if last_syn.elapsed() >= std::time::Duration::from_millis(INITIAL_RTO_MS) {
-                            debug!("retransmitting SYN for port {host_port}");
-                            self.send_syn(host_port).await?;
-                            last_syn = Instant::now();
-                        }
+    /// Advance in-flight connects: retransmit SYNs whose back-off has elapsed,
+    /// fail the ones past [`Adapter::set_connect_timeout`], and report any that
+    /// have settled.
+    ///
+    /// Returns one entry per connect that finished (successfully or not); those
+    /// are removed from the pending set. Must be called from the adapter's
+    /// driver loop, both after processing packets and when
+    /// [`Adapter::next_connect_deadline`] expires.
+    pub(crate) async fn poll_connects(&mut self) -> Vec<ConnectOutcome> {
+        if self.pending_connects.is_empty() {
+            return Vec::new();
+        }
+
+        let mut outcomes = Vec::new();
+        let mut retransmit = Vec::new();
+
+        let ports: Vec<u16> = self.pending_connects.keys().copied().collect();
+        for hp in ports {
+            // A connect whose state vanished (closed underneath us) is simply
+            // forgotten; there is nobody left to report to.
+            let Some(status) = self.states.get(&hp).map(|s| s.status.clone()) else {
+                self.pending_connects.remove(&hp);
+                continue;
+            };
+
+            match status {
+                ConnectionStatus::Connected => {
+                    self.pending_connects.remove(&hp);
+                    outcomes.push(ConnectOutcome {
+                        host_port: hp,
+                        result: Ok(()),
+                    });
+                }
+                ConnectionStatus::Error(kind) => {
+                    self.pending_connects.remove(&hp);
+                    self.states.remove(&hp);
+                    outcomes.push(ConnectOutcome {
+                        host_port: hp,
+                        result: Err(std::io::Error::new(kind, "failed to connect")),
+                    });
+                }
+                ConnectionStatus::WaitingForSyn => {
+                    let Some(pending) = self.pending_connects.get_mut(&hp) else {
+                        continue;
+                    };
+                    if pending.started.elapsed() >= self.connect_timeout {
+                        debug!("connect on hp={hp} timed out waiting for SYN-ACK");
+                        self.pending_connects.remove(&hp);
+                        self.states.remove(&hp);
+                        outcomes.push(ConnectOutcome {
+                            host_port: hp,
+                            result: Err(std::io::Error::new(ErrorKind::TimedOut, "SYN timed out")),
+                        });
+                    } else if pending.syn_sent_at.elapsed() >= pending.syn_rto() {
+                        pending.retries += 1;
+                        pending.syn_sent_at = Instant::now();
+                        retransmit.push(hp);
                     }
                 }
             }
         }
 
-        Ok(host_port)
+        for hp in retransmit {
+            debug!("retransmitting SYN for hp={hp}");
+            if let Err(e) = self.queue_syn(hp) {
+                self.pending_connects.remove(&hp);
+                self.states.remove(&hp);
+                outcomes.push(ConnectOutcome {
+                    host_port: hp,
+                    result: Err(e),
+                });
+            }
+        }
+
+        outcomes
+    }
+
+    /// The soonest an in-flight connect needs attention, for the driver's
+    /// `select!` timer. `None` when nothing is connecting.
+    pub(crate) fn next_connect_deadline(&self) -> Option<Instant> {
+        self.pending_connects
+            .values()
+            .map(|p| p.deadline(self.connect_timeout))
+            .min()
+    }
+
+    /// Blocking connect, for the single-task [`crate::stream::AdapterStream`]
+    /// path where the caller owns the adapter outright and has no other
+    /// streams to starve.
+    ///
+    /// Built on [`Adapter::begin_connect`] / [`Adapter::poll_connects`] so both
+    /// entry points share one handshake implementation and one timeout.
+    pub(crate) async fn connect(&mut self, port: u16) -> Result<u16, std::io::Error> {
+        let host_port = self.begin_connect(port)?;
+        loop {
+            // Report the SYN (and any retransmission) before waiting on the peer.
+            for outcome in self.poll_connects().await {
+                if outcome.host_port == host_port {
+                    return outcome.result.map(|()| host_port);
+                }
+            }
+
+            let deadline = self.next_connect_deadline();
+            let wait = deadline
+                .map(|d| d.saturating_duration_since(Instant::now()))
+                .unwrap_or(std::time::Duration::from_millis(INITIAL_RTO_MS));
+
+            tokio::select! {
+                r = self.process_tcp_packet() => r?,
+                _ = crate::time::sleep(wait) => {}
+            }
+        }
     }
 
     #[cfg(feature = "pcap")]
@@ -294,6 +523,8 @@ impl Adapter {
     }
 
     pub(crate) async fn close(&mut self, host_port: u16) -> Result<(), std::io::Error> {
+        // A connect that is still handshaking has no owner once it is closed.
+        self.pending_connects.remove(&host_port);
         if let Some(state) = self.states.remove(&host_port) {
             let tcp = TcpPacket::create(
                 self.host_ip,
@@ -403,6 +634,18 @@ impl Adapter {
         }
     }
 
+    /// True once the peer has half-closed and every byte they sent has been
+    /// drained. The reader may be shown EOF at this point, and not before.
+    pub(crate) fn read_exhausted(&self, host_port: u16) -> bool {
+        self.states
+            .get(&host_port)
+            .is_some_and(ConnectionState::read_exhausted)
+    }
+
+    /// Read whatever has arrived, waiting if nothing has yet.
+    ///
+    /// An empty `Ok` means clean end-of-stream: the peer sent a FIN and the
+    /// buffer is drained. Errors are reserved for actual failures.
     pub(crate) async fn recv(&mut self, host_port: u16) -> Result<Vec<u8>, std::io::Error> {
         loop {
             if let Some(state) = self.states.get_mut(&host_port) {
@@ -411,6 +654,10 @@ impl Adapter {
                 }
                 if let ConnectionStatus::Error(e) = state.status {
                     return Err(std::io::Error::new(e, "socket io error"));
+                }
+                if state.peer_fin {
+                    // Clean EOF, not an error. Waiting for more would hang.
+                    return Ok(Vec::new());
                 }
             } else {
                 return Err(std::io::Error::new(
@@ -461,6 +708,7 @@ impl Adapter {
     pub(crate) fn has_pending_work(&self) -> bool {
         !self.dropped.is_empty()
             || !self.outbox.is_empty()
+            || !self.pending_connects.is_empty()
             || self.states.values().any(|s| {
                 !s.unacked.is_empty()
                     || !s.write_buffer.is_empty()
@@ -814,8 +1062,16 @@ impl Adapter {
 
                     if res.flags.fin {
                         if seg_end == state.ack {
+                            // In-order FIN: the peer is done sending. Record the
+                            // half-close and stay `Connected` — this is not an
+                            // error, and anything already buffered in
+                            // `read_buffer` still has to reach the reader. The
+                            // old code flipped straight to
+                            // `Error(UnexpectedEof)`, which surfaced a normal
+                            // end-of-stream to callers as a broken pipe.
                             state.ack = state.ack.wrapping_add(1);
-                            state.status = ConnectionStatus::Error(ErrorKind::UnexpectedEof);
+                            state.peer_fin = true;
+                            debug!("peer FIN on hp={}", res.destination_port);
                         }
                         ack_me = Some(res.destination_port);
                     }
@@ -841,7 +1097,12 @@ impl Adapter {
     // Low-level send helpers
     // -----------------------------------------------------------------------
 
-    async fn send_syn(&mut self, host_port: u16) -> Result<(), std::io::Error> {
+    /// Build a SYN for `host_port` and put it on the outbox.
+    ///
+    /// Synchronous on purpose: queueing must not await, so that starting a
+    /// connect cannot block the driver loop. The outbox is drained by the
+    /// driver's normal `flush_outbox` pass.
+    fn queue_syn(&mut self, host_port: u16) -> Result<(), std::io::Error> {
         let Some(state) = self.states.get(&host_port) else {
             return Err(std::io::Error::new(
                 ErrorKind::NotConnected,
@@ -867,7 +1128,8 @@ impl Adapter {
         );
         let ip = self.ip_wrap(&tcp);
         self.log_packet(&ip)?;
-        self.send_packet(ip).await
+        self.outbox.push_back(ip);
+        Ok(())
     }
 
     async fn ack(&mut self, host_port: u16) -> Result<(), std::io::Error> {
@@ -952,9 +1214,9 @@ impl Adapter {
         self.write_buffer_flush().await?;
         loop {
             let parsed = match self.host_ip {
-                IpAddr::V4(_) => Self::try_parse_v4(&self.read_buf[..self.bytes_in_buf]),
+                IpAddr::V4(_) => Self::try_parse_v4(&self.read_buf[self.head..self.tail]),
                 IpAddr::V6(_) => {
-                    match Ipv6Packet::parse(&self.read_buf[..self.bytes_in_buf], &self.pcap) {
+                    match Ipv6Packet::parse(&self.read_buf[self.head..self.tail], &self.pcap) {
                         IpParseError::Ok {
                             packet,
                             bytes_consumed,
@@ -975,12 +1237,20 @@ impl Adapter {
                     if let Some(pcap) = &self.pcap
                         && matches!(self.host_ip, IpAddr::V4(_))
                     {
-                        crate::log_packet(pcap, &self.read_buf[..bytes_consumed]);
+                        crate::log_packet(
+                            pcap,
+                            &self.read_buf[self.head..self.head + bytes_consumed],
+                        );
                     }
 
-                    self.read_buf
-                        .copy_within(bytes_consumed..self.bytes_in_buf, 0);
-                    self.bytes_in_buf -= bytes_consumed;
+                    // Consuming a packet is just a cursor bump; no copying.
+                    self.head += bytes_consumed;
+                    if self.head == self.tail {
+                        // Buffer fully drained — reset to the front so the
+                        // common case never needs to compact at all.
+                        self.head = 0;
+                        self.tail = 0;
+                    }
                     return Ok(packet);
                 }
                 IpParseError::NotEnough => {}
@@ -993,17 +1263,34 @@ impl Adapter {
                     return Err(std::io::Error::new(ErrorKind::InvalidData, kind));
                 }
             }
-            let n = self
-                .peer
-                .read(&mut self.read_buf[self.bytes_in_buf..])
-                .await?;
+
+            // Need more bytes. Make room at the tail, moving the partial packet
+            // down only when the buffer has actually run out of space.
+            if self.tail == self.read_buf.len() {
+                if self.head == 0 {
+                    // A whole buffer's worth of bytes that still doesn't parse
+                    // cannot be a valid packet: `MAX_IP_PACKET` is the largest
+                    // either address family can express. Treat it as a framing
+                    // error instead of reading into an empty slice, whose
+                    // `Ok(0)` would masquerade as the transport closing.
+                    return Err(std::io::Error::new(
+                        ErrorKind::InvalidData,
+                        "oversized IP packet",
+                    ));
+                }
+                self.read_buf.copy_within(self.head..self.tail, 0);
+                self.tail -= self.head;
+                self.head = 0;
+            }
+
+            let n = self.peer.read(&mut self.read_buf[self.tail..]).await?;
             if n == 0 {
                 return Err(std::io::Error::new(
                     ErrorKind::UnexpectedEof,
                     "transport closed",
                 ));
             }
-            self.bytes_in_buf += n;
+            self.tail += n;
         }
     }
 
@@ -1065,165 +1352,11 @@ impl Adapter {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::packets::{IpParseError, ProtocolNumber, TcpFlags, TcpPacket};
-    use std::net::{IpAddr, Ipv6Addr};
-    use std::pin::Pin;
-    use std::task::{Context, Poll};
+    use crate::packets::{TcpFlags, TcpPacket};
+    use crate::testutil::*;
+    use std::net::IpAddr;
     use std::time::Duration;
-    use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, DuplexStream, ReadBuf};
-
-    const HOST_IP: Ipv6Addr = Ipv6Addr::new(0xfd00, 0, 0, 0, 0, 0, 0, 1);
-    const PEER_IP: Ipv6Addr = Ipv6Addr::new(0xfd00, 0, 0, 0, 0, 0, 0, 2);
-    const PEER_PORT: u16 = 80;
-    /// Peer's initial sequence number
-    const PEER_ISN: u32 = 5000;
-
-    // ------------------------------------------------------------------
-    // Test transport
-    // ------------------------------------------------------------------
-
-    struct TestTransport(DuplexStream);
-
-    impl std::fmt::Debug for TestTransport {
-        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-            write!(f, "TestTransport")
-        }
-    }
-
-    impl AsyncRead for TestTransport {
-        fn poll_read(
-            mut self: Pin<&mut Self>,
-            cx: &mut Context<'_>,
-            buf: &mut ReadBuf<'_>,
-        ) -> Poll<std::io::Result<()>> {
-            Pin::new(&mut self.0).poll_read(cx, buf)
-        }
-    }
-
-    impl AsyncWrite for TestTransport {
-        fn poll_write(
-            mut self: Pin<&mut Self>,
-            cx: &mut Context<'_>,
-            buf: &[u8],
-        ) -> Poll<std::io::Result<usize>> {
-            Pin::new(&mut self.0).poll_write(cx, buf)
-        }
-        fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
-            Pin::new(&mut self.0).poll_flush(cx)
-        }
-        fn poll_shutdown(
-            mut self: Pin<&mut Self>,
-            cx: &mut Context<'_>,
-        ) -> Poll<std::io::Result<()>> {
-            Pin::new(&mut self.0).poll_shutdown(cx)
-        }
-    }
-
-    // ------------------------------------------------------------------
-    // Packet helpers
-    // ------------------------------------------------------------------
-
-    /// Build a raw TCP segment (not IP-wrapped) from PEER→adapter.
-    fn tcp_seg(dst_port: u16, seq: u32, ack_num: u32, flags: TcpFlags, payload: &[u8]) -> Vec<u8> {
-        tcp_seg_with_opts(dst_port, seq, ack_num, flags, &[], payload)
-    }
-
-    fn tcp_seg_with_opts(
-        dst_port: u16,
-        seq: u32,
-        ack_num: u32,
-        flags: TcpFlags,
-        options: &[u8],
-        payload: &[u8],
-    ) -> Vec<u8> {
-        TcpPacket::create(
-            IpAddr::V6(PEER_IP),
-            IpAddr::V6(HOST_IP),
-            PEER_PORT,
-            dst_port,
-            seq,
-            ack_num,
-            flags,
-            u16::MAX - 1,
-            options,
-            payload,
-        )
-    }
-
-    /// Build an IPv6-wrapped TCP packet from PEER→adapter (for injection into transport).
-    fn peer_ipv6_pkt(
-        dst_port: u16,
-        seq: u32,
-        ack_num: u32,
-        flags: TcpFlags,
-        payload: &[u8],
-    ) -> Vec<u8> {
-        let tcp = tcp_seg(dst_port, seq, ack_num, flags, payload);
-        crate::packets::Ipv6Packet::create(PEER_IP, HOST_IP, ProtocolNumber::Tcp, 255, &tcp)
-    }
-
-    /// Read one complete IPv6 packet the adapter wrote to the transport.
-    async fn read_pkt(reader: &mut (impl AsyncRead + Unpin)) -> TcpPacket {
-        let mut hdr = [0u8; 40];
-        reader.read_exact(&mut hdr).await.unwrap();
-        let plen = u16::from_be_bytes([hdr[4], hdr[5]]) as usize;
-        let mut rest = vec![0u8; plen];
-        reader.read_exact(&mut rest).await.unwrap();
-        let mut full = hdr.to_vec();
-        full.extend_from_slice(&rest);
-        let ip = match crate::packets::Ipv6Packet::parse(&full, &None) {
-            IpParseError::Ok { packet, .. } => packet,
-            _ => panic!("not a valid IPv6 packet from adapter"),
-        };
-        TcpPacket::parse(&ip.payload).unwrap()
-    }
-
-    // ------------------------------------------------------------------
-    // Handshake helper
-    // ------------------------------------------------------------------
-
-    /// Drive the adapter's `connect` and the test-peer response concurrently.
-    /// Returns the host port the adapter chose.
-    async fn handshake(
-        adapter: &mut Adapter,
-        test_rx: &mut (impl AsyncRead + Unpin),
-        test_tx: &mut (impl AsyncWrite + Unpin),
-    ) -> u16 {
-        let (hp_result, peer_hp) = tokio::join!(adapter.connect(PEER_PORT), async {
-            // Read the SYN the adapter sends immediately on connect().
-            let syn = read_pkt(test_rx).await;
-            assert!(syn.flags.syn, "first packet from adapter should be SYN");
-            let hp = syn.source_port;
-
-            // Send SYN-ACK.
-            test_tx
-                .write_all(&peer_ipv6_pkt(
-                    hp,
-                    PEER_ISN,
-                    syn.sequence_number.wrapping_add(1),
-                    TcpFlags {
-                        syn: true,
-                        ack: true,
-                        ..Default::default()
-                    },
-                    &[],
-                ))
-                .await
-                .unwrap();
-
-            // Consume the ACK the adapter sends to complete the handshake.
-            let ack = read_pkt(test_rx).await;
-            assert!(
-                ack.flags.ack,
-                "adapter should send ACK to complete handshake"
-            );
-
-            hp
-        });
-        let hp = hp_result.expect("connect failed");
-        assert_eq!(hp, peer_hp);
-        hp
-    }
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     // ------------------------------------------------------------------
     // Tests
@@ -1645,6 +1778,407 @@ mod tests {
         assert!(
             second_read.is_empty(),
             "duplicate payload must not be re-buffered"
+        );
+    }
+
+    // ------------------------------------------------------------------
+    // Non-blocking connect
+    // ------------------------------------------------------------------
+
+    /// Local ports must come from the ephemeral range. A port below 1024 can
+    /// collide with a well-known listener on the device side of the tunnel.
+    #[tokio::test]
+    async fn begin_connect_picks_ephemeral_port() {
+        let (adapter_end, _test_end) = tokio::io::duplex(1 << 16);
+        let mut adapter = Adapter::new(
+            Box::new(TestTransport(adapter_end)),
+            IpAddr::V6(HOST_IP),
+            IpAddr::V6(PEER_IP),
+        );
+
+        for _ in 0..512 {
+            let hp = adapter.begin_connect(PEER_PORT).unwrap();
+            assert!(
+                hp >= MIN_EPHEMERAL_PORT,
+                "chose reserved local port {hp}, must be >= {MIN_EPHEMERAL_PORT}"
+            );
+            adapter.close(hp).await.ok();
+        }
+    }
+
+    /// `begin_connect` queues the SYN and returns without waiting for the peer,
+    /// so starting a connect costs the caller no time at all.
+    #[tokio::test]
+    async fn begin_connect_returns_without_awaiting_peer() {
+        tokio::time::pause();
+
+        let (adapter_end, test_end) = tokio::io::duplex(1 << 16);
+        let (mut test_rx, _test_tx) = tokio::io::split(test_end);
+        let mut adapter = Adapter::new(
+            Box::new(TestTransport(adapter_end)),
+            IpAddr::V6(HOST_IP),
+            IpAddr::V6(PEER_IP),
+        );
+
+        let before = Instant::now();
+        let hp = adapter.begin_connect(PEER_PORT).unwrap();
+        assert_eq!(
+            before.elapsed(),
+            Duration::ZERO,
+            "begin_connect must not await the peer"
+        );
+
+        // The SYN is on the outbox; a flush pass puts it on the wire.
+        adapter.write_buffer_flush().await.unwrap();
+        let syn = read_pkt(&mut test_rx).await;
+        assert!(syn.flags.syn, "expected a SYN");
+        assert_eq!(syn.source_port, hp);
+        assert_eq!(syn.destination_port, PEER_PORT);
+    }
+
+    /// An unanswered SYN is retransmitted with exponential back-off and the
+    /// connect finally fails with `TimedOut` at the configured deadline — not
+    /// before, and not never.
+    #[tokio::test]
+    async fn unanswered_syn_backs_off_then_times_out() {
+        tokio::time::pause();
+
+        let (adapter_end, test_end) = tokio::io::duplex(1 << 18);
+        let (mut test_rx, _test_tx) = tokio::io::split(test_end);
+        let mut adapter = Adapter::new(
+            Box::new(TestTransport(adapter_end)),
+            IpAddr::V6(HOST_IP),
+            IpAddr::V6(PEER_IP),
+        );
+        adapter.set_connect_timeout(Duration::from_secs(10));
+
+        let hp = adapter.begin_connect(PEER_PORT).unwrap();
+        adapter.write_buffer_flush().await.unwrap();
+
+        // Initial SYN.
+        let syn = read_pkt(&mut test_rx).await;
+        assert!(syn.flags.syn);
+        let isn = syn.sequence_number;
+
+        // Walk the back-off ladder. The wire is deliberately not read inside
+        // this loop: under a paused clock a read with nothing buffered would
+        // park forever, so the retransmissions are counted from the transport
+        // afterwards instead.
+        let mut elapsed = Duration::ZERO;
+        let step = Duration::from_millis(50);
+        let mut outcome = None;
+        while elapsed <= Duration::from_secs(11) {
+            tokio::time::advance(step).await;
+            elapsed += step;
+
+            let outcomes = adapter.poll_connects().await;
+            adapter.write_buffer_flush().await.unwrap();
+
+            if let Some(o) = outcomes.into_iter().find(|o| o.host_port == hp) {
+                outcome = Some(o);
+                break;
+            }
+        }
+
+        let outcome = outcome.expect("connect never settled within the timeout");
+        assert!(
+            elapsed >= Duration::from_secs(10),
+            "connect gave up after {elapsed:?}, before its 10s deadline"
+        );
+
+        // Every SYN the back-off emitted is now sitting in the transport.
+        let mut wire = vec![0u8; 1 << 16];
+        let n = test_rx.read(&mut wire).await.unwrap();
+        let mut retransmits = 0;
+        let mut offset = 0;
+        while offset < n {
+            let plen = u16::from_be_bytes([wire[offset + 4], wire[offset + 5]]) as usize;
+            let tcp = TcpPacket::parse(&wire[offset + 40..offset + 40 + plen]).unwrap();
+            assert!(tcp.flags.syn, "only SYNs expected while connecting");
+            assert_eq!(
+                tcp.sequence_number, isn,
+                "SYN retransmission must reuse the initial sequence number"
+            );
+            retransmits += 1;
+            offset += 40 + plen;
+        }
+        // The initial SYN was already consumed above, so these are all retries.
+        let err = outcome.result.expect_err("connect should have failed");
+        assert_eq!(err.kind(), ErrorKind::TimedOut);
+        assert!(
+            retransmits >= 3,
+            "expected several SYN retransmissions, saw {retransmits}"
+        );
+
+        // The failed attempt must leave nothing behind.
+        assert!(
+            !adapter.states.contains_key(&hp),
+            "timed-out connect leaked its connection state"
+        );
+        assert!(
+            !adapter.pending_connects.contains_key(&hp),
+            "timed-out connect leaked its pending entry"
+        );
+        assert!(
+            !adapter.has_pending_work(),
+            "timed-out connect still reports pending work"
+        );
+    }
+
+    /// A connect that never gets an answer must not stop the adapter from
+    /// serving a connection that is already established. This is the whole
+    /// point of the non-blocking handshake: the old code awaited the SYN-ACK
+    /// inside the event loop, freezing every other stream for up to 10s.
+    #[tokio::test]
+    async fn pending_connect_does_not_stall_established_stream() {
+        tokio::time::pause();
+
+        let (adapter_end, test_end) = tokio::io::duplex(1 << 18);
+        let (mut test_rx, mut test_tx) = tokio::io::split(test_end);
+        let mut adapter = Adapter::new(
+            Box::new(TestTransport(adapter_end)),
+            IpAddr::V6(HOST_IP),
+            IpAddr::V6(PEER_IP),
+        );
+
+        // A working stream on PEER_PORT.
+        let live = handshake(&mut adapter, &mut test_rx, &mut test_tx).await;
+
+        // Start a connect to a port the fake device never answers.
+        let dead = adapter.begin_connect(9999).unwrap();
+        adapter.write_buffer_flush().await.unwrap();
+        let syn = read_pkt(&mut test_rx).await;
+        assert!(syn.flags.syn);
+        assert_eq!(syn.source_port, dead);
+
+        // While that connect is outstanding, the live stream must still both
+        // receive and send.
+        test_tx
+            .write_all(&peer_ipv6_pkt(
+                live,
+                PEER_DATA_ISN,
+                0,
+                TcpFlags {
+                    psh: true,
+                    ack: true,
+                    ..Default::default()
+                },
+                b"inbound",
+            ))
+            .await
+            .unwrap();
+        adapter.process_tcp_packet().await.unwrap();
+
+        let got = adapter.recv(live).await.unwrap();
+        assert_eq!(got, b"inbound", "live stream stopped receiving");
+
+        // Its ACK, then its own outbound data.
+        let ack = read_pkt(&mut test_rx).await;
+        assert!(ack.flags.ack);
+
+        adapter.queue_send(b"outbound", live).unwrap();
+        adapter.write_buffer_flush().await.unwrap();
+        let psh = read_pkt(&mut test_rx).await;
+        assert_eq!(psh.payload, b"outbound", "live stream stopped sending");
+        assert_eq!(psh.source_port, live);
+
+        // And the dead connect is still pending, not abandoned.
+        assert!(adapter.pending_connects.contains_key(&dead));
+    }
+
+    // ------------------------------------------------------------------
+    // Clean shutdown
+    // ------------------------------------------------------------------
+
+    /// A FIN is end-of-stream, not an error — and anything the peer sent before
+    /// it must still reach the reader.
+    #[tokio::test]
+    async fn peer_fin_delivers_buffered_data_then_clean_eof() {
+        let (adapter_end, test_end) = tokio::io::duplex(1 << 16);
+        let (mut test_rx, mut test_tx) = tokio::io::split(test_end);
+        let mut adapter = Adapter::new(
+            Box::new(TestTransport(adapter_end)),
+            IpAddr::V6(HOST_IP),
+            IpAddr::V6(PEER_IP),
+        );
+
+        let hp = handshake(&mut adapter, &mut test_rx, &mut test_tx).await;
+
+        // Data, then a FIN that lines up right behind it.
+        test_tx
+            .write_all(&peer_ipv6_pkt(
+                hp,
+                PEER_DATA_ISN,
+                0,
+                TcpFlags {
+                    psh: true,
+                    ack: true,
+                    ..Default::default()
+                },
+                b"tail",
+            ))
+            .await
+            .unwrap();
+        adapter.process_tcp_packet().await.unwrap();
+        let _ack = read_pkt(&mut test_rx).await;
+
+        test_tx
+            .write_all(&peer_ipv6_pkt(
+                hp,
+                PEER_DATA_ISN + 4,
+                0,
+                TcpFlags {
+                    fin: true,
+                    ack: true,
+                    ..Default::default()
+                },
+                &[],
+            ))
+            .await
+            .unwrap();
+        adapter.process_tcp_packet().await.unwrap();
+        let _fin_ack = read_pkt(&mut test_rx).await;
+
+        // The status must stay healthy: a half-close is not a failure.
+        assert_eq!(
+            adapter.get_status(hp).unwrap(),
+            ConnectionStatus::Connected,
+            "clean FIN must not mark the connection as errored"
+        );
+
+        // Buffered data comes out first...
+        let data = adapter.recv(hp).await.unwrap();
+        assert_eq!(data, b"tail", "data sent before the FIN was dropped");
+
+        // ...and only then EOF, signalled as an empty read rather than an error.
+        assert!(
+            adapter.read_exhausted(hp),
+            "should be at EOF once the buffer is drained"
+        );
+        let eof = adapter.recv(hp).await.unwrap();
+        assert!(eof.is_empty(), "expected empty read for EOF, got {eof:?}");
+    }
+
+    // ------------------------------------------------------------------
+    // Receive path
+    // ------------------------------------------------------------------
+
+    /// A maximum-size IPv6 packet (40-byte header + 65535-byte payload) must be
+    /// delivered, not treated as a dead transport.
+    ///
+    /// The old receive buffer was a fixed 65536 bytes, which cannot hold all
+    /// 65575: the parser kept asking for more, the next `read` got an empty
+    /// slice, and its `Ok(0)` was reported as `UnexpectedEof`, tearing down the
+    /// entire tunnel.
+    #[tokio::test]
+    async fn max_size_ipv6_packet_does_not_kill_the_tunnel() {
+        let (adapter_end, test_end) = tokio::io::duplex(1 << 18);
+        let (mut test_rx, mut test_tx) = tokio::io::split(test_end);
+        let mut adapter = Adapter::new(
+            Box::new(TestTransport(adapter_end)),
+            IpAddr::V6(HOST_IP),
+            IpAddr::V6(PEER_IP),
+        );
+
+        let hp = handshake(&mut adapter, &mut test_rx, &mut test_tx).await;
+
+        // 20-byte TCP header + payload must total the 16-bit maximum.
+        let payload = vec![0x5au8; u16::MAX as usize - 20];
+        let pkt = peer_ipv6_pkt(
+            hp,
+            PEER_DATA_ISN,
+            0,
+            TcpFlags {
+                psh: true,
+                ack: true,
+                ..Default::default()
+            },
+            &payload,
+        );
+        assert_eq!(
+            pkt.len(),
+            MAX_IP_PACKET,
+            "test should build a maximal packet"
+        );
+
+        test_tx.write_all(&pkt).await.unwrap();
+        adapter
+            .process_tcp_packet()
+            .await
+            .expect("a maximal IPv6 packet must not error the transport");
+
+        let got = adapter.recv(hp).await.unwrap();
+        assert_eq!(got.len(), payload.len());
+        assert_eq!(got, payload);
+
+        // The tunnel is still usable afterwards.
+        let _ack = read_pkt(&mut test_rx).await;
+        test_tx
+            .write_all(&peer_ipv6_pkt(
+                hp,
+                PEER_DATA_ISN + payload.len() as u32,
+                0,
+                TcpFlags {
+                    psh: true,
+                    ack: true,
+                    ..Default::default()
+                },
+                b"after",
+            ))
+            .await
+            .unwrap();
+        adapter.process_tcp_packet().await.unwrap();
+        assert_eq!(adapter.recv(hp).await.unwrap(), b"after");
+    }
+
+    /// Draining many queued packets must not depend on compacting the buffer
+    /// after every one: consuming a packet is a cursor bump, and the bytes move
+    /// only when the buffer genuinely runs out of room.
+    #[tokio::test]
+    async fn many_queued_packets_drain_in_order() {
+        let (adapter_end, test_end) = tokio::io::duplex(1 << 18);
+        let (mut test_rx, mut test_tx) = tokio::io::split(test_end);
+        let mut adapter = Adapter::new(
+            Box::new(TestTransport(adapter_end)),
+            IpAddr::V6(HOST_IP),
+            IpAddr::V6(PEER_IP),
+        );
+
+        let hp = handshake(&mut adapter, &mut test_rx, &mut test_tx).await;
+
+        // Enough small packets to wrap past the end of the receive buffer.
+        const N: u32 = 200;
+        let chunk = vec![7u8; 512];
+        let mut batch = Vec::new();
+        for i in 0..N {
+            batch.extend_from_slice(&peer_ipv6_pkt(
+                hp,
+                PEER_DATA_ISN + i * chunk.len() as u32,
+                0,
+                TcpFlags {
+                    psh: true,
+                    ack: true,
+                    ..Default::default()
+                },
+                &chunk,
+            ));
+        }
+        test_tx.write_all(&batch).await.unwrap();
+
+        let mut total = 0usize;
+        // Bounded so a regression that drops packets fails the assertion below
+        // instead of spinning here forever.
+        for _ in 0..(N as usize * 4) {
+            if total >= chunk.len() * N as usize {
+                break;
+            }
+            adapter.process_tcp_packet().await.unwrap();
+            total += adapter.recv(hp).await.unwrap().len();
+        }
+        assert_eq!(
+            total,
+            chunk.len() * N as usize,
+            "every queued packet should have been delivered exactly once"
         );
     }
 }

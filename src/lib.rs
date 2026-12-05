@@ -101,6 +101,9 @@ pub mod handle;
 pub mod packets;
 pub mod stream;
 
+#[cfg(test)]
+pub(crate) mod testutil;
+
 /// `Option<PcapLog>` is the type of the optional pcap log handle threaded through
 /// packet parsing. With the `pcap` feature on this is the real
 /// `Arc<tokio::sync::Mutex<tokio::fs::File>>`; with it off (or on wasm32, where
