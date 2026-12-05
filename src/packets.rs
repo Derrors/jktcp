@@ -644,21 +644,22 @@ impl TcpPacket {
             sum += packet.len() as u32;
         }
 
-        // Create a copy of the packet with checksum field zeroed out
-        let mut packet_copy = packet.to_vec();
-        if packet_copy.len() >= 18 {
-            packet_copy[16] = 0;
-            packet_copy[17] = 0;
+        // Sum all 16-bit words in the packet, treating the checksum field
+        // (bytes 16..18) as zero.
+        //
+        // This used to `to_vec()` the whole packet just to blank those two
+        // bytes — a heap allocation and a full copy of every outbound segment.
+        // The field is 16-bit aligned, so skipping it in place is exact.
+        let mut i = 0;
+        while i + 1 < packet.len() {
+            if i != 16 {
+                sum += u16::from_be_bytes([packet[i], packet[i + 1]]) as u32;
+            }
+            i += 2;
         }
-
-        // Sum all 16-bit words in the packet
-        for chunk in packet_copy.chunks(2) {
-            let word = if chunk.len() == 2 {
-                u16::from_be_bytes([chunk[0], chunk[1]])
-            } else {
-                u16::from_be_bytes([chunk[0], 0]) // Padding for odd-length packets
-            };
-            sum += word as u32;
+        // Odd-length packet: the final byte is padded with a zero.
+        if i < packet.len() {
+            sum += u16::from_be_bytes([packet[i], 0]) as u32;
         }
 
         // Fold sum to 16 bits
@@ -692,6 +693,49 @@ pub fn parse_window_scale(options: &[u8]) -> Option<u8> {
                 // Window scale: kind=3, length=3, shift.
                 if i + 2 < options.len() && options[i + 1] == 3 {
                     return Some(options[i + 2].min(14));
+                }
+                return None;
+            }
+            _ => {
+                // Skip unknown TLV option by its length byte.
+                if i + 1 >= options.len() {
+                    return None;
+                }
+                let len = options[i + 1] as usize;
+                if len < 2 {
+                    return None;
+                }
+                i += len;
+            }
+        }
+    }
+    None
+}
+
+/// Build the Maximum Segment Size option for a SYN (RFC 9293 §3.2).
+///
+/// Without it the peer has to assume the default 536-byte MSS, which on a
+/// tunnel with a much larger MTU costs a great deal of per-segment overhead.
+pub fn mss_option(mss: u16) -> [u8; 4] {
+    // kind=2, length=4, value (16 bits, big endian)
+    let [hi, lo] = mss.to_be_bytes();
+    [2, 4, hi, lo]
+}
+
+/// Scan a TCP options blob for the MSS option. Returns the advertised value if
+/// present and well-formed; otherwise None.
+pub fn parse_mss(options: &[u8]) -> Option<u16> {
+    let mut i = 0;
+    while i < options.len() {
+        match options[i] {
+            0 => return None, // End-of-options
+            1 => {
+                i += 1; // NOP
+            }
+            2 => {
+                // MSS: kind=2, length=4, value.
+                if i + 3 < options.len() && options[i + 1] == 4 {
+                    return Some(u16::from_be_bytes([options[i + 2], options[i + 3]]));
                 }
                 return None;
             }

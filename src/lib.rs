@@ -2,8 +2,8 @@
 //!
 //! `jktcp` is intentionally simplified: it targets **reliable, ordered transports**
 //! (e.g. CDTunnel, a Unix socket carrying raw IP frames) where real packet loss is
-//! rare. It still implements stop-and-wait retransmission with exponential back-off
-//! so that transient glitches do not silently drop data.
+//! rare. It implements sliding-window flow control, RFC 6298 adaptive RTO, and
+//! fast retransmit so that transient stalls or drops do not silently lose data.
 //!
 //! # Two usage patterns
 //!
@@ -78,14 +78,16 @@
 //!
 //! Both paths share the same [`adapter::Adapter`] logic:
 //!
-//! - Data is sent stop-and-wait: a second segment is not put on the wire until
-//!   the first is acknowledged.
-//! - If no ACK arrives within the RTO (200 ms initially, doubling on each retry),
-//!   the segment is retransmitted.
-//! - After 5 failed attempts the connection is closed with
-//!   `ErrorKind::TimedOut`.
-//! - Out-of-order segments (sequence number ahead of expected) are dropped
-//!   silently; duplicate segments (already acknowledged) are re-ACKed.
+//! - Data is sent up to `min(send_window, peer_window)` using a sliding window,
+//!   batched into a single transport write per flush.
+//! - Retransmission timeout follows RFC 6298 (`srtt`/`rttvar`, seeded from the
+//!   handshake, clamped to `[200 ms, 8 s]`), with 3-dup-ACK fast retransmit
+//!   (RFC 5681) and zero-window persist probing.
+//! - If a segment goes unacknowledged for the 15 s retransmit budget, the
+//!   connection fails with `ErrorKind::TimedOut`.
+//! - Out-of-order segments (sequence number ahead of expected) are dropped and
+//!   immediately answered with a duplicate ACK; duplicate segments (already
+//!   acknowledged) are re-ACKed without re-buffering.
 //!
 //! # PCAP capture
 //!
@@ -100,6 +102,9 @@ pub mod adapter;
 pub mod handle;
 pub mod packets;
 pub mod stream;
+
+#[cfg(test)]
+pub(crate) mod testutil;
 
 /// `Option<PcapLog>` is the type of the optional pcap log handle threaded through
 /// packet parsing. With the `pcap` feature on this is the real
