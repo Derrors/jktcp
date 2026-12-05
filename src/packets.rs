@@ -648,9 +648,8 @@ impl TcpPacket {
         // (bytes 16..18) as zero.
         //
         // This used to `to_vec()` the whole packet just to blank those two
-        // bytes — a heap allocation and a full copy of every segment, on the
-        // send path and again on the receive path. The field is 16-bit
-        // aligned, so skipping it in place is exact.
+        // bytes — a heap allocation and a full copy of every outbound segment.
+        // The field is 16-bit aligned, so skipping it in place is exact.
         let mut i = 0;
         while i + 1 < packet.len() {
             if i != 16 {

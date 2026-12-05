@@ -6,6 +6,8 @@
 
 use std::net::{IpAddr, Ipv6Addr};
 use std::pin::Pin;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::task::{Context, Poll};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, DuplexStream, ReadBuf};
 
@@ -57,6 +59,72 @@ impl AsyncWrite for TestTransport {
     }
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
         Pin::new(&mut self.0).poll_shutdown(cx)
+    }
+}
+
+/// Transport wrapper that counts `poll_write` and `poll_flush` calls so tests
+/// can directly assert batching / syscall coalescing rather than inferring it.
+pub struct CountingTransport {
+    inner: DuplexStream,
+    pub writes: Arc<AtomicUsize>,
+    pub flushes: Arc<AtomicUsize>,
+}
+
+impl CountingTransport {
+    pub fn new(inner: DuplexStream) -> (Self, Arc<AtomicUsize>, Arc<AtomicUsize>) {
+        let writes = Arc::new(AtomicUsize::new(0));
+        let flushes = Arc::new(AtomicUsize::new(0));
+        (
+            Self {
+                inner,
+                writes: Arc::clone(&writes),
+                flushes: Arc::clone(&flushes),
+            },
+            writes,
+            flushes,
+        )
+    }
+}
+
+impl std::fmt::Debug for CountingTransport {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "CountingTransport")
+    }
+}
+
+impl AsyncRead for CountingTransport {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.inner).poll_read(cx, buf)
+    }
+}
+
+impl AsyncWrite for CountingTransport {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        let r = Pin::new(&mut self.inner).poll_write(cx, buf);
+        if matches!(r, Poll::Ready(Ok(n)) if n > 0) {
+            self.writes.fetch_add(1, Ordering::Relaxed);
+        }
+        r
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        let r = Pin::new(&mut self.inner).poll_flush(cx);
+        if matches!(r, Poll::Ready(Ok(()))) {
+            self.flushes.fetch_add(1, Ordering::Relaxed);
+        }
+        r
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.inner).poll_shutdown(cx)
     }
 }
 
@@ -239,6 +307,17 @@ pub async fn handshake(
     test_rx: &mut (impl AsyncRead + Unpin),
     test_tx: &mut (impl AsyncWrite + Unpin),
 ) -> u16 {
+    handshake_with_opts(adapter, test_rx, test_tx, &[]).await
+}
+
+/// Same as [`handshake`], with custom TCP options on the peer's SYN-ACK (for
+/// example, a Window Scale or MSS option).
+pub async fn handshake_with_opts(
+    adapter: &mut crate::adapter::Adapter,
+    test_rx: &mut (impl AsyncRead + Unpin),
+    test_tx: &mut (impl AsyncWrite + Unpin),
+    syn_ack_opts: &[u8],
+) -> u16 {
     let (hp_result, peer_hp) = tokio::join!(adapter.connect(PEER_PORT), async {
         // Read the SYN the adapter sends immediately on connect().
         let syn = read_pkt(test_rx).await;
@@ -247,7 +326,7 @@ pub async fn handshake(
 
         // Send SYN-ACK.
         test_tx
-            .write_all(&peer_ipv6_pkt(
+            .write_all(&ipv6_wrap_opts(
                 hp,
                 PEER_ISN,
                 syn.sequence_number.wrapping_add(1),
@@ -256,7 +335,7 @@ pub async fn handshake(
                     ack: true,
                     ..Default::default()
                 },
-                &[],
+                syn_ack_opts,
             ))
             .await
             .unwrap();
