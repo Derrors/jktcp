@@ -891,8 +891,8 @@ mod tests {
         assert_eq!(got, 0xB861);
 
         let mut sum: u32 = 0;
-        for chunk in pkt.chunks_exact(2) {
-            sum += u16::from_be_bytes([chunk[0], chunk[1]]) as u32;
+        for &chunk in pkt.as_chunks::<2>().0 {
+            sum += u16::from_be_bytes(chunk) as u32;
         }
         while sum >> 16 != 0 {
             sum = (sum & 0xFFFF) + (sum >> 16);

@@ -1,0 +1,51 @@
+name: CI
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  check:
+    name: Format, Clippy & Tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      # Pin toolchain to match iphone-control so upstream clippy lint additions
+      # do not break CI without code changes.
+      - uses: dtolnay/rust-toolchain@1.99.1
+        with:
+          components: clippy, rustfmt
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ci-1.99.1
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+      - name: Clippy (all targets)
+        run: cargo clippy --all-targets --locked -- -D warnings
+      - name: Clippy (no default features)
+        run: cargo clippy --no-default-features --lib --locked -- -D warnings
+      - name: Unit tests
+        run: cargo test --lib --locked
+
+  msrv:
+    name: MSRV 1.89 (iphone-control compatibility)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@1.89.0
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ci-msrv-1.89
+      - name: Check library compiles on MSRV 1.89
+        run: |
+          cargo check --lib --locked
+          cargo check --no-default-features --lib --locked
