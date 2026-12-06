@@ -107,6 +107,81 @@ type StreamSend = mpsc::Sender<StreamEvent>;
 /// cleanly in FIFO order.
 type ConnectReply = oneshot::Sender<Result<StreamHandle, std::io::Error>>;
 
+/// Bounded per-port UDP receive ring shared between the driver task and its
+/// [`UdpSocketHandle`]. Drops the oldest datagram when full so a slow or paused
+/// UDP consumer (e.g. RTP video) keeps the freshest packets without unbounded
+/// memory growth.
+#[derive(Debug)]
+struct UdpQueueInner {
+    buf: VecDeque<UdpDatagram>,
+    closed: bool,
+}
+
+#[derive(Debug)]
+struct UdpQueue {
+    inner: Mutex<UdpQueueInner>,
+    notify: Notify,
+    cap: usize,
+}
+
+impl UdpQueue {
+    fn new(cap: usize) -> Arc<Self> {
+        Arc::new(Self {
+            inner: Mutex::new(UdpQueueInner {
+                buf: VecDeque::with_capacity(cap.min(64)),
+                closed: false,
+            }),
+            notify: Notify::new(),
+            cap: cap.max(1),
+        })
+    }
+
+    fn push(&self, dg: UdpDatagram) {
+        {
+            let mut g = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+            if g.closed {
+                return;
+            }
+            while g.buf.len() >= self.cap {
+                g.buf.pop_front();
+            }
+            g.buf.push_back(dg);
+        }
+        self.notify.notify_one();
+    }
+
+    fn close(&self) {
+        {
+            let mut g = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+            g.closed = true;
+        }
+        self.notify.notify_waiters();
+    }
+
+    async fn recv(&self) -> Result<UdpDatagram, std::io::Error> {
+        loop {
+            let notified = self.notify.notified();
+            tokio::pin!(notified);
+            // Register the waiter before inspecting `inner` so a `notify_one`
+            // or `notify_waiters` firing between unlock and `.await` is never lost.
+            notified.as_mut().enable();
+            {
+                let mut g = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+                if let Some(dg) = g.buf.pop_front() {
+                    return Ok(dg);
+                }
+                if g.closed {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::BrokenPipe,
+                        "adapter closed",
+                    ));
+                }
+            }
+            notified.await;
+        }
+    }
+}
+
 enum HandleMessage {
     /// Returns the host port
     ConnectToPort {
@@ -123,7 +198,7 @@ enum HandleMessage {
     },
     BindUdp {
         port: u16,
-        res: oneshot::Sender<(u16, mpsc::UnboundedReceiver<UdpDatagram>)>,
+        res: oneshot::Sender<(u16, Arc<UdpQueue>)>,
     },
     UnbindUdp {
         port: u16,
@@ -287,13 +362,14 @@ fn drain_pending_sends(
     progressed
 }
 
-/// Notify every live reader, pending connect, and pending write that the
-/// driver is terminating because of `err`.
+/// Notify every live reader, pending connect, pending write, and bound UDP
+/// socket that the driver is terminating because of `err`.
 fn fail_all(
     err: &std::io::Error,
     handles: &mut HashMap<u16, StreamSend>,
     awaiting_connect: &mut HashMap<u16, ConnectReply>,
     pending_sends: &mut HashMap<u16, VecDeque<PendingSend>>,
+    udp_handles: &mut HashMap<u16, Arc<UdpQueue>>,
 ) {
     for (_, tx) in handles.drain() {
         // Best effort: if the channel is full, dropping `tx` still surfaces
@@ -309,6 +385,9 @@ fn fail_all(
                 .res
                 .send(Err(std::io::Error::new(err.kind(), err.to_string())));
         }
+    }
+    for (_, q) in udp_handles.drain() {
+        q.close();
     }
 }
 
@@ -337,7 +416,7 @@ impl AdapterHandle {
         let weak_tx = tx.downgrade();
         crate::spawn(async move {
             let mut handles: HashMap<u16, StreamSend> = HashMap::new();
-            let mut udp_handles: HashMap<u16, mpsc::UnboundedSender<UdpDatagram>> = HashMap::new();
+            let mut udp_handles: HashMap<u16, Arc<UdpQueue>> = HashMap::new();
             let mut awaiting_connect: HashMap<u16, ConnectReply> = HashMap::new();
             let mut pending_sends: HashMap<u16, VecDeque<PendingSend>> = HashMap::new();
             let mut deferred_closes: HashMap<u16, Instant> = HashMap::new();
@@ -426,7 +505,13 @@ impl AdapterHandle {
                     }
                 }
                 if let Some(e) = flush_err {
-                    fail_all(&e, &mut handles, &mut awaiting_connect, &mut pending_sends);
+                    fail_all(
+                        &e,
+                        &mut handles,
+                        &mut awaiting_connect,
+                        &mut pending_sends,
+                        &mut udp_handles,
+                    );
                     break;
                 }
 
@@ -494,13 +579,19 @@ impl AdapterHandle {
                                         }
                                         HandleMessage::BindUdp { port, res } => {
                                             let bound = adapter.bind_udp(port);
-                                            let (utx, urx) = mpsc::unbounded_channel();
-                                            udp_handles.insert(bound, utx);
-                                            res.send((bound, urx)).ok();
+                                            let queue = UdpQueue::new(crate::adapter::MAX_UDP_QUEUE);
+                                            if let Some(prev) =
+                                                udp_handles.insert(bound, Arc::clone(&queue))
+                                            {
+                                                prev.close();
+                                            }
+                                            res.send((bound, queue)).ok();
                                             false
                                         }
                                         HandleMessage::UnbindUdp { port } => {
-                                            udp_handles.remove(&port);
+                                            if let Some(q) = udp_handles.remove(&port) {
+                                                q.close();
+                                            }
                                             adapter.unbind_udp(port);
                                             false
                                         }
@@ -531,6 +622,7 @@ impl AdapterHandle {
                                                 &mut handles,
                                                 &mut awaiting_connect,
                                                 &mut pending_sends,
+                                                &mut udp_handles,
                                             );
                                             let r = adapter.shutdown().await;
                                             let _ = done.send(r);
@@ -553,6 +645,7 @@ impl AdapterHandle {
                                     &mut handles,
                                     &mut awaiting_connect,
                                     &mut pending_sends,
+                                    &mut udp_handles,
                                 );
                                 let _ = adapter.shutdown().await;
                                 break;
@@ -562,14 +655,20 @@ impl AdapterHandle {
 
                     r = adapter.process_incoming() => {
                         if let Err(e) = r {
-                            fail_all(&e, &mut handles, &mut awaiting_connect, &mut pending_sends);
+                            fail_all(
+                                &e,
+                                &mut handles,
+                                &mut awaiting_connect,
+                                &mut pending_sends,
+                                &mut udp_handles,
+                            );
                             break;
                         }
 
                         if !udp_handles.is_empty() {
                             for dg in adapter.udp_drain() {
-                                if let Some(tx) = udp_handles.get(&dg.destination_port) {
-                                    let _ = tx.send(dg);
+                                if let Some(q) = udp_handles.get(&dg.destination_port) {
+                                    q.push(dg);
                                 }
                             }
                         }
@@ -619,9 +718,9 @@ impl AdapterHandle {
             ));
         }
         match res_rx.await {
-            Ok((local_port, recv_channel)) => Ok(UdpSocketHandle {
+            Ok((local_port, recv_queue)) => Ok(UdpSocketHandle {
                 local_port,
-                recv_channel: tokio::sync::Mutex::new(recv_channel),
+                recv_queue,
                 send_channel: self.sender.clone(),
             }),
             Err(_) => Err(std::io::Error::new(
@@ -943,8 +1042,7 @@ impl Drop for StreamHandle {
 #[derive(Debug)]
 pub struct UdpSocketHandle {
     local_port: u16,
-    // Mutex only to satisfy `Sync`; this is the sole owner of the receiver.
-    recv_channel: tokio::sync::Mutex<mpsc::UnboundedReceiver<UdpDatagram>>,
+    recv_queue: Arc<UdpQueue>,
     send_channel: mpsc::UnboundedSender<HandleMessage>,
 }
 
@@ -956,14 +1054,7 @@ impl UdpSocketHandle {
 
     /// Await the next inbound datagram. Returns `BrokenPipe` if the stack closed.
     pub async fn recv(&self) -> Result<UdpDatagram, std::io::Error> {
-        let mut lock = self.recv_channel.lock().await;
-        match lock.recv().await {
-            Some(dg) => Ok(dg),
-            None => Err(std::io::Error::new(
-                std::io::ErrorKind::BrokenPipe,
-                "adapter closed",
-            )),
-        }
+        self.recv_queue.recv().await
     }
 
     /// Send a datagram from `local_port` to the peer's `destination_port`.
@@ -1963,5 +2054,139 @@ mod tests {
             "expected orderly FIN after draining written payload"
         );
         assert_eq!(received, payload);
+    }
+
+    #[tokio::test]
+    async fn udp_handle_bounds_queue_dropping_oldest_and_fails_on_stalled_transport() {
+        use crate::packets::{Ipv6Packet, ProtocolNumber, UdpPacket};
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        // 1) Bounded UDP queue drops oldest datagrams on consumer lag.
+        {
+            let (adapter_end, device_end) = tokio::io::duplex(1 << 20);
+            let (_dev_rx, mut dev_tx) = tokio::io::split(device_end);
+            let adapter = Adapter::new(
+                Box::new(TestTransport(adapter_end)),
+                IpAddr::V6(HOST_IP),
+                IpAddr::V6(PEER_IP),
+            );
+            let handle = adapter.to_async_handle();
+            let udp = handle.bind_udp(7777).await.unwrap();
+
+            let total = crate::adapter::MAX_UDP_QUEUE + 25;
+            for i in 0..total {
+                let udp_pkt = UdpPacket::create(
+                    IpAddr::V6(PEER_IP),
+                    IpAddr::V6(HOST_IP),
+                    5000,
+                    7777,
+                    &(i as u32).to_be_bytes(),
+                );
+                let ip = Ipv6Packet::create(PEER_IP, HOST_IP, ProtocolNumber::Udp, 64, &udp_pkt);
+                dev_tx.write_all(&ip).await.unwrap();
+            }
+            dev_tx.flush().await.unwrap();
+
+            // Wait briefly for driver to ingest all datagrams into the bounded ring.
+            tokio::time::sleep(Duration::from_millis(50)).await;
+
+            let mut got = Vec::with_capacity(crate::adapter::MAX_UDP_QUEUE);
+            for _ in 0..crate::adapter::MAX_UDP_QUEUE {
+                let dg = tokio::time::timeout(Duration::from_secs(2), udp.recv())
+                    .await
+                    .expect("expected buffered UDP datagram")
+                    .unwrap();
+                got.push(u32::from_be_bytes(dg.data.as_slice().try_into().unwrap()));
+            }
+            let expected: Vec<u32> = (25..total as u32).collect();
+            assert_eq!(
+                got, expected,
+                "UdpSocketHandle must drop oldest datagrams when exceeding MAX_UDP_QUEUE"
+            );
+            assert!(
+                tokio::time::timeout(Duration::from_millis(30), udp.recv())
+                    .await
+                    .is_err(),
+                "no stale extra datagrams should remain"
+            );
+        }
+
+        // 2) Stalled underlying transport triggers write_timeout and wakes blocked UDP recv with BrokenPipe.
+        {
+            #[derive(Debug)]
+            struct StallableTransport {
+                inner: tokio::io::DuplexStream,
+                stalled: Arc<AtomicBool>,
+            }
+            impl AsyncRead for StallableTransport {
+                fn poll_read(
+                    mut self: Pin<&mut Self>,
+                    cx: &mut std::task::Context<'_>,
+                    buf: &mut tokio::io::ReadBuf<'_>,
+                ) -> Poll<std::io::Result<()>> {
+                    Pin::new(&mut self.inner).poll_read(cx, buf)
+                }
+            }
+            impl AsyncWrite for StallableTransport {
+                fn poll_write(
+                    mut self: Pin<&mut Self>,
+                    cx: &mut std::task::Context<'_>,
+                    buf: &[u8],
+                ) -> Poll<std::io::Result<usize>> {
+                    if self.stalled.load(Ordering::Acquire) {
+                        return Poll::Pending;
+                    }
+                    Pin::new(&mut self.inner).poll_write(cx, buf)
+                }
+                fn poll_flush(
+                    mut self: Pin<&mut Self>,
+                    cx: &mut std::task::Context<'_>,
+                ) -> Poll<std::io::Result<()>> {
+                    if self.stalled.load(Ordering::Acquire) {
+                        return Poll::Pending;
+                    }
+                    Pin::new(&mut self.inner).poll_flush(cx)
+                }
+                fn poll_shutdown(
+                    mut self: Pin<&mut Self>,
+                    cx: &mut std::task::Context<'_>,
+                ) -> Poll<std::io::Result<()>> {
+                    if self.stalled.load(Ordering::Acquire) {
+                        return Poll::Pending;
+                    }
+                    Pin::new(&mut self.inner).poll_shutdown(cx)
+                }
+            }
+
+            let (adapter_end, _device_end) = tokio::io::duplex(64 * 1024);
+            let stalled = Arc::new(AtomicBool::new(true));
+            let mut adapter = Adapter::new(
+                Box::new(StallableTransport {
+                    inner: adapter_end,
+                    stalled: Arc::clone(&stalled),
+                }),
+                IpAddr::V6(HOST_IP),
+                IpAddr::V6(PEER_IP),
+            );
+            adapter.set_write_timeout(Duration::from_millis(50));
+            let mut handle = adapter.to_async_handle();
+            let udp = handle.bind_udp(8888).await.unwrap();
+
+            // Start a connect (queues a SYN into `outbox`) while writes are stalled -> driver hits
+            // `write_timeout` in `flush_outbox`, terminates cleanly, and wakes BOTH `connect` and `udp.recv`.
+            let recv_task = tokio::spawn(async move { udp.recv().await });
+            let conn_err = tokio::time::timeout(Duration::from_secs(2), handle.connect(PEER_PORT))
+                .await
+                .expect("stalled transport must fail connect via write_timeout")
+                .unwrap_err();
+            assert_eq!(conn_err.kind(), std::io::ErrorKind::TimedOut);
+
+            let udp_err = tokio::time::timeout(Duration::from_secs(2), recv_task)
+                .await
+                .expect("UDP recv must wake when driver exits on write_timeout")
+                .unwrap()
+                .unwrap_err();
+            assert_eq!(udp_err.kind(), std::io::ErrorKind::BrokenPipe);
+        }
     }
 }

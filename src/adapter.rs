@@ -111,6 +111,17 @@ const DEFAULT_SEND_WINDOW: usize = 1 << 20; // 1 MiB
 /// before its state is forcibly reaped so the entry cannot leak indefinitely.
 const DEFAULT_CLOSE_TIMEOUT: std::time::Duration = RETRANSMIT_BUDGET;
 
+/// Maximum time a single underlying transport write / flush / shutdown step in
+/// [`Adapter::flush_outbox`] (or [`Adapter::shutdown`]) may block making zero
+/// progress before failing with `ErrorKind::TimedOut`. Prevents a silently
+/// dropped tunnel peer from wedging the driver loop indefinitely.
+const DEFAULT_WRITE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Maximum number of unread UDP datagrams buffered per bound local port before
+/// oldest datagrams are dropped to keep memory bounded (favoring fresh packets
+/// for real-time RTP/display streams).
+pub(crate) const MAX_UDP_QUEUE: usize = 256;
+
 // ---------------------------------------------------------------------------
 // Unacknowledged segment tracking
 // ---------------------------------------------------------------------------
@@ -229,11 +240,16 @@ struct ConnectionState {
     /// Current retransmission timeout, derived from `srtt`/`rttvar`.
     rto: std::time::Duration,
 
-    // --- Fast retransmit (RFC 5681) ---
+    // --- Fast retransmit / NewReno recovery (RFC 5681 / RFC 6582) ---
     /// Highest cumulative ACK seen, to recognise duplicates.
     last_ack_seen: u32,
     /// Consecutive duplicate ACKs for `last_ack_seen`.
     dup_acks: u32,
+    /// When in NewReno fast recovery, the highest sequence number sent when
+    /// recovery started (`recover` in RFC 6582 §3.2). Partial ACKs below this
+    /// point immediately retransmit the next unacked segment; an ACK reaching
+    /// or passing it exits recovery.
+    fast_recovery_end: Option<u32>,
 
     // --- Persist timer (zero-window probing) ---
     /// When the last zero-window probe went out, if the peer's window is shut.
@@ -294,6 +310,7 @@ impl ConnectionState {
             rto: INITIAL_RTO,
             last_ack_seen: 0,
             dup_acks: 0,
+            fast_recovery_end: None,
             zwp_sent_at: None,
             zwp_probes: 0,
             closing: false,
@@ -315,6 +332,7 @@ impl ConnectionState {
         self.bytes_in_flight = 0;
         self.write_buffer.clear();
         self.pending_ack = false;
+        self.fast_recovery_end = None;
         self.clear_persist();
     }
 
@@ -427,6 +445,9 @@ pub struct Adapter {
     /// How long a closing connection may wait for its send buffer / unacked
     /// segments to drain before being forcibly reaped.
     close_timeout: std::time::Duration,
+    /// Maximum time a single transport write / flush / shutdown step may stall
+    /// making zero progress before failing with `TimedOut`.
+    write_timeout: std::time::Duration,
     dropped: Vec<u16>,
     /// Receive staging buffer, parsed as the window `read_buf[head..tail]`.
     ///
@@ -458,6 +479,9 @@ pub struct Adapter {
     outbox: Vec<u8>,
     /// How many leading bytes of `outbox` have already been written to `peer`.
     outbox_offset: usize,
+    /// Last `host_port` served during round-robin [`Self::write_buffer_flush`]
+    /// so no single bulk stream can starve sibling streams on the same tunnel.
+    flush_cursor: u16,
 }
 
 impl Adapter {
@@ -470,6 +494,7 @@ impl Adapter {
             pending_connects: HashMap::new(),
             connect_timeout: DEFAULT_CONNECT_TIMEOUT,
             close_timeout: DEFAULT_CLOSE_TIMEOUT,
+            write_timeout: DEFAULT_WRITE_TIMEOUT,
             dropped: Vec::new(),
             read_buf: vec![0u8; MAX_IP_PACKET],
             head: 0,
@@ -481,6 +506,7 @@ impl Adapter {
             udp_sockets: HashMap::new(),
             outbox: Vec::new(),
             outbox_offset: 0,
+            flush_cursor: 0,
         }
     }
 
@@ -534,6 +560,14 @@ impl Adapter {
     /// lands afterwards establishes a connection with no owner.
     pub fn set_connect_timeout(&mut self, timeout: std::time::Duration) -> &mut Self {
         self.connect_timeout = timeout;
+        self
+    }
+
+    /// Maximum time a single underlying transport write, flush, or shutdown
+    /// call may stall without making progress before failing with `TimedOut`.
+    /// Defaults to 10s.
+    pub fn set_write_timeout(&mut self, timeout: std::time::Duration) -> &mut Self {
+        self.write_timeout = timeout;
         self
     }
 
@@ -863,7 +897,9 @@ impl Adapter {
             let _ = self.queue_fin(hp);
         }
         self.flush_outbox().await?;
-        self.peer.shutdown().await
+        crate::time::timeout(self.write_timeout, self.peer.shutdown())
+            .await
+            .map_err(|_| std::io::Error::new(ErrorKind::TimedOut, "transport shutdown timed out"))?
     }
 
     /// Synchronous half of orderly shutdown for `host_port`: marks the
@@ -1138,6 +1174,9 @@ impl Adapter {
     /// Write all queued packets to the transport in one contiguous buffer.
     /// Cancel safe: `outbox_offset` advances only for bytes `peer.write`
     /// actually accepted, so a cancelled flush resumes at the exact byte.
+    /// Each write/flush step is bounded by `write_timeout` so a stalled
+    /// transport making zero progress fails with `TimedOut` instead of wedging
+    /// the driver loop indefinitely.
     async fn flush_outbox(&mut self) -> Result<(), std::io::Error> {
         if self.outbox_offset >= self.outbox.len() {
             self.outbox.clear();
@@ -1145,7 +1184,12 @@ impl Adapter {
             return Ok(());
         }
         while self.outbox_offset < self.outbox.len() {
-            let n = self.peer.write(&self.outbox[self.outbox_offset..]).await?;
+            let n = crate::time::timeout(
+                self.write_timeout,
+                self.peer.write(&self.outbox[self.outbox_offset..]),
+            )
+            .await
+            .map_err(|_| std::io::Error::new(ErrorKind::TimedOut, "transport write timed out"))??;
             if n == 0 {
                 return Err(std::io::Error::new(
                     ErrorKind::WriteZero,
@@ -1156,7 +1200,9 @@ impl Adapter {
         }
         self.outbox.clear();
         self.outbox_offset = 0;
-        self.peer.flush().await
+        crate::time::timeout(self.write_timeout, self.peer.flush())
+            .await
+            .map_err(|_| std::io::Error::new(ErrorKind::TimedOut, "transport flush timed out"))?
     }
 
     // -----------------------------------------------------------------------
@@ -1181,9 +1227,11 @@ impl Adapter {
     }
 
     /// Drain pending write-buffer data into outbound segments, up to the
-    /// effective send window (`min(send_window, peer_window)`), then check
-    /// for timed-out retransmissions, persist probes, closing states, and
-    /// owed ACKs — writing the entire batch in one transport flush.
+    /// effective send window (`min(send_window, peer_window)`), interleaved
+    /// round-robin across active connections starting after `flush_cursor` so
+    /// no bulk stream starves sibling streams, then check for timed-out
+    /// retransmissions, persist probes, closing states, and owed ACKs — writing
+    /// the entire batch in one transport flush.
     pub(crate) async fn write_buffer_flush(&mut self) -> Result<(), std::io::Error> {
         // Finish writing anything a cancelled flush left behind first.
         self.flush_outbox().await?;
@@ -1194,29 +1242,36 @@ impl Adapter {
         // (e.g. peer stuck on zero window forever).
         self.check_closing_timeouts();
 
-        let host_ports: Vec<u16> = self.states.keys().cloned().collect();
-        for hp in host_ports {
-            if self
-                .states
-                .get(&hp)
-                .is_none_or(|s| s.status != ConnectionStatus::Connected)
-            {
-                continue;
-            }
+        let mut host_ports: Vec<u16> = self
+            .states
+            .iter()
+            .filter(|(_, s)| s.status == ConnectionStatus::Connected)
+            .map(|(&hp, _)| hp)
+            .collect();
+        host_ports.sort_unstable();
+        if !host_ports.is_empty() {
+            let start = host_ports.partition_point(|&hp| hp <= self.flush_cursor);
+            host_ports.rotate_left(start);
+        }
 
-            // Inner loop: keep peeling off MSS-sized chunks until either the
-            // write buffer is empty or the window is full.
-            loop {
-                let chunk: Arc<[u8]> = {
+        // Round-robin: emit at most one MSS-sized segment per connection per
+        // pass so interactive streams interleave fairly with bulk transfers
+        // inside the single coalesced outbox flush.
+        let mut last_served: Option<u16> = None;
+        loop {
+            let mut progressed = false;
+            for &hp in &host_ports {
+                let chunk: Option<Arc<[u8]>> = {
                     let Some(state) = self.states.get(&hp) else {
-                        break;
+                        continue;
                     };
-                    if state.write_buffer.is_empty() {
-                        break;
+                    if state.status != ConnectionStatus::Connected || state.write_buffer.is_empty()
+                    {
+                        continue;
                     }
                     let cap = self.send_window.min(state.peer_window as usize);
                     if state.bytes_in_flight >= cap {
-                        break;
+                        continue;
                     }
                     let remaining = cap - state.bytes_in_flight;
                     // Never send a segment larger than the peer said it can
@@ -1228,21 +1283,32 @@ impl Adapter {
                     };
                     let n = state.write_buffer.len().min(mss).min(remaining);
                     if n == 0 {
-                        break;
+                        continue;
                     }
                     let v: Vec<u8> = state.write_buffer.iter().take(n).copied().collect();
-                    Arc::from(v)
+                    Some(Arc::from(v))
                 };
-
+                let Some(chunk) = chunk else {
+                    continue;
+                };
                 let chunk_len = chunk.len();
-                if self.queue_psh(chunk, hp).is_err() {
-                    break;
-                }
-                if let Some(state) = self.states.get_mut(&hp) {
-                    state.write_buffer.drain(..chunk_len);
+                if self.queue_psh(chunk, hp).is_ok() {
+                    if let Some(state) = self.states.get_mut(&hp) {
+                        state.write_buffer.drain(..chunk_len);
+                    }
+                    last_served = Some(hp);
+                    progressed = true;
                 }
             }
+            if !progressed {
+                break;
+            }
+        }
+        if let Some(hp) = last_served {
+            self.flush_cursor = hp;
+        }
 
+        for &hp in &host_ports {
             // The window may be shut rather than merely full. Probe it once
             // `unacked` is empty, or nothing will ever reopen it.
             self.check_persist(hp)?;
@@ -1488,9 +1554,11 @@ impl Adapter {
                     };
 
                     if let Some(state) = self.states.get_mut(&hp) {
-                        // RFC 6298 §5.5: back off on every RTO expiry.
+                        // RFC 6298 §5.5: back off on every RTO expiry and exit
+                        // any in-progress NewReno fast recovery.
                         state.back_off_rto();
                         state.dup_acks = 0;
+                        state.fast_recovery_end = None;
                         state.window_closed = window == 0;
                         state.pending_ack = false;
                         if let Some(seg) = state.unacked.front_mut() {
@@ -1590,6 +1658,9 @@ impl Adapter {
                 udp.payload.len(),
                 udp.destination_port
             );
+            while queue.len() >= MAX_UDP_QUEUE {
+                queue.pop_front();
+            }
             queue.push_back(UdpDatagram {
                 source_port: udp.source_port,
                 destination_port: udp.destination_port,
@@ -1775,10 +1846,30 @@ impl Adapter {
                     if advanced {
                         state.dup_acks = 0;
                         state.last_ack_seen = ack_num;
-                        // RFC 6298 §5.3: restart the retransmission timer for
-                        // the new head segment while keeping `first_sent_at`
-                        // intact for `RETRANSMIT_BUDGET`.
-                        if let Some(next_head) = state.unacked.front_mut() {
+                        if let Some(recover) = state.fast_recovery_end {
+                            if seq_lte(recover, ack_num) {
+                                // RFC 6582 §3.2 full ACK: every segment sent
+                                // prior to entering fast recovery is now ACKed.
+                                state.fast_recovery_end = None;
+                                if let Some(next_head) = state.unacked.front_mut() {
+                                    next_head.sent_at = Instant::now();
+                                }
+                            } else if let Some(seg) = state.unacked.front_mut() {
+                                // RFC 6582 §3.2 partial ACK: another segment
+                                // from the same window was lost — retransmit
+                                // the new head immediately and restart its RTO
+                                // without waiting for a timeout or 3 more dup-ACKs.
+                                seg.retries += 1;
+                                seg.sent_at = Instant::now();
+                                fast_retransmit =
+                                    Some((res.destination_port, seg.seq, seg.data.clone()));
+                            } else {
+                                state.fast_recovery_end = None;
+                            }
+                        } else if let Some(next_head) = state.unacked.front_mut() {
+                            // RFC 6298 §5.3: restart the retransmission timer for
+                            // the new head segment while keeping `first_sent_at`
+                            // intact for `RETRANSMIT_BUDGET`.
                             next_head.sent_at = Instant::now();
                         }
                     } else if !res.flags.syn
@@ -1793,15 +1884,17 @@ impl Adapter {
                             .front()
                             .is_some_and(|head| head.seq == ack_num)
                     {
-                        // RFC 5681 §2 & §3.2: genuine duplicate ACK (same ACK
-                        // number, no payload, no FIN/SYN, window unchanged, not
-                        // a keepalive). Do NOT reset `dup_acks` to 0 after
-                        // triggering — resetting would re-fire fast retransmit
-                        // every 3 dup-ACKs during a large-window loss event.
+                        // RFC 5681 §2 & §3.2 / RFC 6582 §3.2: genuine duplicate
+                        // ACK (same ACK number, no payload, no FIN/SYN, window
+                        // unchanged, not a keepalive). Only enter fast recovery
+                        // when not already recovering; subsequent drops in the
+                        // same flight are recovered via NewReno partial ACKs.
                         state.dup_acks = state.dup_acks.saturating_add(1);
-                        if state.dup_acks == DUP_ACK_THRESHOLD
+                        if state.fast_recovery_end.is_none()
+                            && state.dup_acks == DUP_ACK_THRESHOLD
                             && let Some(seg) = state.unacked.front_mut()
                         {
+                            state.fast_recovery_end = Some(state.seq);
                             seg.retries += 1;
                             seg.sent_at = Instant::now();
                             fast_retransmit =
@@ -4628,5 +4721,235 @@ mod tests {
                 .is_err(),
             "must not emit an extra bare window-update ACK after piggybacked PSH"
         );
+    }
+
+    #[tokio::test]
+    async fn udp_queue_bounds_per_port_and_drops_oldest() {
+        let (adapter_end, _test_end) = tokio::io::duplex(64 * 1024);
+        let mut adapter = Adapter::new(
+            Box::new(TestTransport(adapter_end)),
+            IpAddr::V6(HOST_IP),
+            IpAddr::V6(PEER_IP),
+        );
+        let local_port = adapter.bind_udp(5555);
+        assert_eq!(local_port, 5555);
+
+        let total = MAX_UDP_QUEUE + 40;
+        for i in 0..total {
+            let udp = UdpPacket::create(
+                IpAddr::V6(PEER_IP),
+                IpAddr::V6(HOST_IP),
+                4000,
+                local_port,
+                &(i as u32).to_be_bytes(),
+            );
+            adapter.process_udp_packet(&udp);
+        }
+
+        let drained = adapter.udp_drain();
+        assert_eq!(drained.len(), MAX_UDP_QUEUE);
+        let seqs: Vec<u32> = drained
+            .iter()
+            .map(|d| u32::from_be_bytes(d.data.as_slice().try_into().unwrap()))
+            .collect();
+        let expected: Vec<u32> = (40..total as u32).collect();
+        assert_eq!(
+            seqs, expected,
+            "UDP queue must retain the newest MAX_UDP_QUEUE datagrams and drop the oldest"
+        );
+    }
+
+    #[tokio::test]
+    async fn write_buffer_flush_interleaves_streams_round_robin_and_rotates_cursor() {
+        let (adapter_end, test_end) = tokio::io::duplex(1 << 18);
+        let (mut test_rx, mut test_tx) = tokio::io::split(test_end);
+        let mut adapter = Adapter::new(
+            Box::new(TestTransport(adapter_end)),
+            IpAddr::V6(HOST_IP),
+            IpAddr::V6(PEER_IP),
+        );
+        adapter.set_mss(100);
+
+        let hp1 = handshake(&mut adapter, &mut test_rx, &mut test_tx).await;
+        let hp2 = handshake(&mut adapter, &mut test_rx, &mut test_tx).await;
+        assert_ne!(hp1, hp2);
+        let (lo, hi) = if hp1 < hp2 { (hp1, hp2) } else { (hp2, hp1) };
+
+        // Queue 3 MSS-sized segments on each stream simultaneously.
+        adapter.queue_send(&[0x11; 300], lo).unwrap();
+        adapter.queue_send(&[0x22; 300], hi).unwrap();
+        adapter.write_buffer_flush().await.unwrap();
+
+        let mut ports = Vec::with_capacity(6);
+        for _ in 0..6 {
+            let pkt = read_pkt(&mut test_rx).await;
+            assert_eq!(pkt.payload.len(), 100);
+            ports.push(pkt.source_port);
+        }
+        // Strict round-robin alternation (starting with `lo` since `flush_cursor == 0`).
+        assert_eq!(
+            ports,
+            vec![lo, hi, lo, hi, lo, hi],
+            "expected round-robin segment interleaving across concurrent streams"
+        );
+
+        // `flush_cursor` ended on `hi`, so on the next flush `lo` still comes right after `hi`
+        // (wrap-around). Now send ONLY on `lo` so `flush_cursor` advances to `lo`, then queue
+        // 1 segment on both and verify `hi` goes first on the following flush.
+        adapter.queue_send(&[0x33; 100], lo).unwrap();
+        adapter.write_buffer_flush().await.unwrap();
+        let single = read_pkt(&mut test_rx).await;
+        assert_eq!(single.source_port, lo);
+
+        adapter.queue_send(&[0x44; 100], lo).unwrap();
+        adapter.queue_send(&[0x55; 100], hi).unwrap();
+        adapter.write_buffer_flush().await.unwrap();
+        let next1 = read_pkt(&mut test_rx).await;
+        let next2 = read_pkt(&mut test_rx).await;
+        assert_eq!(
+            (next1.source_port, next2.source_port),
+            (hi, lo),
+            "flush_cursor must rotate so the previously unserved port starts next"
+        );
+    }
+
+    #[tokio::test]
+    async fn newreno_partial_ack_retransmits_second_lost_segment_immediately() {
+        let (adapter_end, test_end) = tokio::io::duplex(1 << 18);
+        let (mut test_rx, mut test_tx) = tokio::io::split(test_end);
+        let mut adapter = Adapter::new(
+            Box::new(TestTransport(adapter_end)),
+            IpAddr::V6(HOST_IP),
+            IpAddr::V6(PEER_IP),
+        );
+        adapter.set_mss(100);
+
+        let hp = handshake(&mut adapter, &mut test_rx, &mut test_tx).await;
+        let mut payload = Vec::with_capacity(500);
+        for seg_idx in 1u8..=5 {
+            payload.extend(std::iter::repeat_n(seg_idx, 100));
+        }
+        adapter.queue_send(&payload, hp).unwrap();
+        adapter.write_buffer_flush().await.unwrap();
+
+        let mut sent = Vec::with_capacity(5);
+        for _ in 0..5 {
+            sent.push(read_pkt(&mut test_rx).await);
+        }
+        let s1_seq = sent[0].sequence_number;
+        let s2_seq = sent[1].sequence_number;
+        let recover_seq = sent[4].sequence_number.wrapping_add(100);
+
+        let send_ack = |ack_num: u32| {
+            peer_ipv6_pkt(
+                hp,
+                PEER_DATA_ISN,
+                ack_num,
+                TcpFlags {
+                    ack: true,
+                    ..Default::default()
+                },
+                &[],
+            )
+        };
+
+        // Simulate S1 and S2 dropped while S3, S4, S5 arrive -> 3 dup-ACKs for S1.
+        for _ in 0..DUP_ACK_THRESHOLD {
+            test_tx.write_all(&send_ack(s1_seq)).await.unwrap();
+        }
+        adapter.process_incoming().await.unwrap();
+        adapter.flush_outbox().await.unwrap();
+
+        let rtx1 = tokio::time::timeout(Duration::from_millis(100), read_pkt(&mut test_rx))
+            .await
+            .expect("3 dup-ACKs must fast-retransmit S1");
+        assert_eq!(rtx1.sequence_number, s1_seq);
+        assert_eq!(rtx1.payload, vec![1u8; 100]);
+        assert_eq!(adapter.states[&hp].fast_recovery_end, Some(recover_seq));
+
+        // Peer receives S1 and sends a partial ACK for S2 (below `recover_seq`).
+        // NewReno must immediately retransmit S2 without waiting for RTO (MIN_RTO = 200 ms).
+        test_tx.write_all(&send_ack(s2_seq)).await.unwrap();
+        adapter.process_incoming().await.unwrap();
+        adapter.flush_outbox().await.unwrap();
+
+        let rtx2 = tokio::time::timeout(Duration::from_millis(50), read_pkt(&mut test_rx))
+            .await
+            .expect("NewReno partial ACK must immediately retransmit S2 without waiting for RTO");
+        assert_eq!(rtx2.sequence_number, s2_seq);
+        assert_eq!(rtx2.payload, vec![2u8; 100]);
+        assert_eq!(adapter.states[&hp].fast_recovery_end, Some(recover_seq));
+
+        // Peer receives S2 and cumulatively ACKs S2..S5 (`recover_seq`) -> exits fast recovery.
+        test_tx.write_all(&send_ack(recover_seq)).await.unwrap();
+        adapter.process_incoming().await.unwrap();
+        adapter.flush_outbox().await.unwrap();
+
+        assert_eq!(adapter.states[&hp].fast_recovery_end, None);
+        assert!(adapter.states[&hp].unacked.is_empty());
+        assert!(
+            tokio::time::timeout(Duration::from_millis(30), read_pkt(&mut test_rx))
+                .await
+                .is_err(),
+            "full ACK exiting fast recovery must not emit spurious retransmissions"
+        );
+    }
+
+    #[tokio::test]
+    async fn flush_outbox_times_out_when_transport_stalls() {
+        use std::pin::Pin;
+        use std::task::{Context, Poll};
+        use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+
+        #[derive(Debug)]
+        struct StalledWriteTransport;
+
+        impl AsyncRead for StalledWriteTransport {
+            fn poll_read(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+                _buf: &mut ReadBuf<'_>,
+            ) -> Poll<std::io::Result<()>> {
+                Poll::Pending
+            }
+        }
+
+        impl AsyncWrite for StalledWriteTransport {
+            fn poll_write(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+                _buf: &[u8],
+            ) -> Poll<std::io::Result<usize>> {
+                Poll::Pending
+            }
+
+            fn poll_flush(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+            ) -> Poll<std::io::Result<()>> {
+                Poll::Pending
+            }
+
+            fn poll_shutdown(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+            ) -> Poll<std::io::Result<()>> {
+                Poll::Pending
+            }
+        }
+
+        let mut adapter = Adapter::new(
+            Box::new(StalledWriteTransport),
+            IpAddr::V6(HOST_IP),
+            IpAddr::V6(PEER_IP),
+        );
+        adapter.set_write_timeout(Duration::from_millis(40));
+        adapter.queue_packet(&[0x60; 40]);
+
+        let err = tokio::time::timeout(Duration::from_secs(1), adapter.write_buffer_flush())
+            .await
+            .expect("flush_outbox must not hang past write_timeout")
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::TimedOut);
     }
 }
