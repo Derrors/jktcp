@@ -1249,7 +1249,7 @@ impl Adapter {
         }
 
         // Reap connections that were dropped while we had the lock.
-        let dropped: Vec<u16> = self.dropped.drain(..).collect();
+        let dropped: Vec<u16> = std::mem::take(&mut self.dropped);
         for hp in dropped {
             if self.states.contains_key(&hp) {
                 let _ = self.begin_close(hp);

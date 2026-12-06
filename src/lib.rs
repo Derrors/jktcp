@@ -301,6 +301,7 @@ mod tests {
     const SERVER_PORT: u16 = 5555;
 
     #[tokio::test]
+    #[ignore = "requires /dev/net/tun (root / CAP_NET_ADMIN) and interactive stdin"]
     async fn local_tcp() {
         let our_ip = Ipv6Addr::from_str("fd12:3456:789a::1").unwrap();
         let their_ip = Ipv6Addr::from_str("fd12:3456:789a::2").unwrap();
@@ -384,6 +385,7 @@ mod tests {
     const SPEED_PORT: u16 = 5556;
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[ignore = "requires /dev/net/tun (root / CAP_NET_ADMIN)"]
     async fn handle_speed() {
         const TOTAL_BYTES: usize = 16 << 20; // 16 MiB
         const CHUNK_SIZE: usize = 4096;
