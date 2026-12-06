@@ -245,10 +245,13 @@ struct ConnectionState {
     last_ack_seen: u32,
     /// Consecutive duplicate ACKs for `last_ack_seen`.
     dup_acks: u32,
-    /// When in NewReno fast recovery, the highest sequence number sent when
-    /// recovery started (`recover` in RFC 6582 §3.2). Partial ACKs below this
-    /// point immediately retransmit the next unacked segment; an ACK reaching
-    /// or passing it exits recovery.
+    /// When in NewReno fast recovery, the next-to-send sequence number recorded
+    /// when recovery started (equivalent to RFC 6582 §3.2 `recover` + 1).
+    /// Partial ACKs below this point immediately retransmit the next unacked
+    /// segment and restart its RTO; an ACK reaching or passing it exits
+    /// recovery. Because this stack has no dynamic `cwnd`/`ssthresh` (pacing
+    /// uses fixed `send_window` + peer's advertised window), RFC 6582 §3.2's
+    /// congestion-window deflation/inflation steps intentionally do not apply.
     fast_recovery_end: Option<u32>,
 
     // --- Persist timer (zero-window probing) ---
@@ -1658,8 +1661,16 @@ impl Adapter {
                 udp.payload.len(),
                 udp.destination_port
             );
+            let mut dropped = 0usize;
             while queue.len() >= MAX_UDP_QUEUE {
                 queue.pop_front();
+                dropped += 1;
+            }
+            if dropped > 0 {
+                debug!(
+                    "udp queue full on local port {}, dropped {dropped} oldest datagram(s)",
+                    udp.destination_port
+                );
             }
             queue.push_back(UdpDatagram {
                 source_port: udp.source_port,
@@ -1859,6 +1870,8 @@ impl Adapter {
                                 // from the same window was lost — retransmit
                                 // the new head immediately and restart its RTO
                                 // without waiting for a timeout or 3 more dup-ACKs.
+                                // (This stack has no dynamic cwnd/ssthresh, so
+                                // §3.2's cwnd deflation/inflation steps do not apply.)
                                 seg.retries += 1;
                                 seg.sent_at = Instant::now();
                                 fast_retransmit =

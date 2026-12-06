@@ -47,7 +47,7 @@ use tokio::{
     io::{AsyncRead, AsyncWrite},
     sync::{Notify, mpsc, oneshot},
 };
-use tracing::trace;
+use tracing::{debug, trace};
 
 use crate::adapter::{ConnectionStatus, UdpDatagram};
 use crate::time::Instant;
@@ -142,8 +142,16 @@ impl UdpQueue {
             if g.closed {
                 return;
             }
+            let mut dropped = 0usize;
             while g.buf.len() >= self.cap {
                 g.buf.pop_front();
+                dropped += 1;
+            }
+            if dropped > 0 {
+                debug!(
+                    "udp handle queue full on local port {}, dropped {dropped} oldest datagram(s)",
+                    dg.destination_port
+                );
             }
             g.buf.push_back(dg);
         }
