@@ -43,12 +43,15 @@ impl Ipv4Packet {
         let version = version_ihl >> 4;
         let ihl = (version_ihl & 0x0F) * 4; // send help I don't understand bitwise ops
 
-        if version != 4 || packet.len() < ihl as usize {
+        if version != 4 || ihl < 20 || packet.len() < ihl as usize {
             return None;
         }
 
         let tos = packet[1];
         let total_length = u16::from_be_bytes([packet[2], packet[3]]);
+        if (total_length as usize) < (ihl as usize) || (total_length as usize) > packet.len() {
+            return None;
+        }
         let identification = u16::from_be_bytes([packet[4], packet[5]]);
         let flags_fragment = u16::from_be_bytes([packet[6], packet[7]]);
         let flags = (flags_fragment >> 13) as u8;
@@ -117,6 +120,13 @@ impl Ipv4Packet {
 
         let tos = header[1];
         let total_length = u16::from_be_bytes([header[2], header[3]]);
+        if (total_length as usize) < (ihl as usize) {
+            debug!("Got an IPv4 packet with total_length ({total_length}) < ihl ({ihl})");
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "IPv4 total_length smaller than header length",
+            ));
+        }
         let identification = u16::from_be_bytes([header[4], header[5]]);
         let flags_fragment = u16::from_be_bytes([header[6], header[7]]);
         let flags = (flags_fragment >> 13) as u8;
@@ -509,18 +519,24 @@ impl TcpPacket {
 
         // Parse options if the header is longer than 20 bytes
         let options_end = data_offset as usize;
-        let options = if options_end > 20 && options_end <= packet.len() {
+        if options_end < 20 || options_end > packet.len() {
+            debug!(
+                "Got an invalid TCP data_offset ({options_end}) for packet len {}",
+                packet.len()
+            );
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "Invalid TCP data offset",
+            ));
+        }
+        let options = if options_end > 20 {
             packet[20..options_end].to_vec()
         } else {
             Vec::new()
         };
 
         // Payload starts after the header
-        let payload = if packet.len() > options_end {
-            packet[options_end..].to_vec()
-        } else {
-            Vec::new()
-        };
+        let payload = packet[options_end..].to_vec();
 
         Ok(Self {
             source_port,
@@ -962,5 +978,154 @@ mod tests {
 
         let t1 = TcpPacket::parse(&b1);
         println!("{t1:#?}");
+    }
+
+    #[test]
+    fn ipv4_parse_validates_ihl_and_total_length_bounds() {
+        let valid = Ipv4Packet::create(
+            Ipv4Addr::new(10, 0, 0, 1),
+            Ipv4Addr::new(10, 0, 0, 2),
+            ProtocolNumber::Tcp,
+            64,
+            b"hello",
+        );
+
+        // 1) Valid packet parses cleanly; trailing bytes beyond total_length are ignored.
+        let mut with_trailer = valid.clone();
+        with_trailer.extend_from_slice(b"EXTRA");
+        let parsed = Ipv4Packet::parse(&with_trailer).expect("valid IPv4 packet must parse");
+        assert_eq!(parsed.ihl, 20);
+        assert_eq!(parsed.total_length, 25);
+        assert_eq!(parsed.payload, b"hello");
+        assert!(parsed.options.is_empty());
+
+        // 2) ihl < 20 (e.g. IHL=0 or IHL=4 => 16 bytes) must be rejected.
+        for bad_ihl in [0u8, 4u8] {
+            let mut pkt = valid.clone();
+            pkt[0] = (4 << 4) | bad_ihl;
+            assert!(
+                Ipv4Packet::parse(&pkt).is_none(),
+                "ihl={} bytes must be rejected",
+                bad_ihl * 4
+            );
+        }
+
+        // 3) total_length < ihl (e.g. total_length=19 with ihl=20, or total_length=20 with ihl=24).
+        let mut short_total = valid.clone();
+        short_total[2..4].copy_from_slice(&19u16.to_be_bytes());
+        assert!(
+            Ipv4Packet::parse(&short_total).is_none(),
+            "total_length < 20 must be rejected"
+        );
+
+        let mut opts_short_total = vec![0u8; 28];
+        opts_short_total[0] = (4 << 4) | 6; // ihl = 24
+        opts_short_total[2..4].copy_from_slice(&20u16.to_be_bytes());
+        assert!(
+            Ipv4Packet::parse(&opts_short_total).is_none(),
+            "total_length < ihl (with options) must be rejected"
+        );
+
+        // 4) total_length > packet.len() must return None instead of panicking.
+        let mut overlong = valid.clone();
+        let overlong_len = (overlong.len() + 1) as u16;
+        overlong[2..4].copy_from_slice(&overlong_len.to_be_bytes());
+        assert!(
+            Ipv4Packet::parse(&overlong).is_none(),
+            "total_length > packet.len() must return None"
+        );
+
+        // 5) Valid packet with 4 bytes of IPv4 options and payload.
+        let mut with_opts = vec![0u8; 27];
+        with_opts[0] = (4 << 4) | 6; // ihl = 24
+        with_opts[2..4].copy_from_slice(&27u16.to_be_bytes());
+        with_opts[20..24].copy_from_slice(&[1, 2, 3, 4]);
+        with_opts[24..27].copy_from_slice(b"abc");
+        let parsed = Ipv4Packet::parse(&with_opts).expect("valid IPv4 with options");
+        assert_eq!(parsed.ihl, 24);
+        assert_eq!(parsed.options, vec![1, 2, 3, 4]);
+        assert_eq!(parsed.payload, b"abc");
+    }
+
+    #[tokio::test]
+    async fn ipv4_from_reader_rejects_total_length_smaller_than_ihl_and_reads_valid_packets() {
+        // 1) total_length < ihl (20-byte header claiming total_length = 12) -> InvalidData, no panic.
+        let mut bad = vec![0u8; 20];
+        bad[0] = (4 << 4) | 5; // ihl = 20
+        bad[2..4].copy_from_slice(&12u16.to_be_bytes());
+        let mut cursor = std::io::Cursor::new(bad);
+        let err = Ipv4Packet::from_reader(&mut cursor, &None)
+            .await
+            .expect_err("total_length < ihl must return InvalidData");
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+
+        // 2) total_length < ihl with options (ihl = 24, total_length = 20) -> InvalidData.
+        let mut bad_opts = vec![0u8; 24];
+        bad_opts[0] = (4 << 4) | 6; // ihl = 24
+        bad_opts[2..4].copy_from_slice(&20u16.to_be_bytes());
+        let mut cursor = std::io::Cursor::new(bad_opts);
+        let err = Ipv4Packet::from_reader(&mut cursor, &None)
+            .await
+            .expect_err("total_length < ihl with options must return InvalidData");
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+
+        // 3) Valid header + options + payload reads cleanly.
+        let mut good = vec![0u8; 26];
+        good[0] = (4 << 4) | 6; // ihl = 24
+        good[2..4].copy_from_slice(&26u16.to_be_bytes());
+        good[20..24].copy_from_slice(&[9, 8, 7, 6]);
+        good[24..26].copy_from_slice(b"hi");
+        let mut cursor = std::io::Cursor::new(good);
+        let parsed = Ipv4Packet::from_reader(&mut cursor, &None)
+            .await
+            .expect("valid IPv4 must read cleanly");
+        assert_eq!(parsed.options, vec![9, 8, 7, 6]);
+        assert_eq!(parsed.payload, b"hi");
+    }
+
+    #[test]
+    fn tcp_parse_validates_data_offset_bounds() {
+        let valid = TcpPacket::create(
+            IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)),
+            IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2)),
+            1234,
+            5678,
+            100,
+            200,
+            TcpFlags {
+                ack: true,
+                ..Default::default()
+            },
+            1024,
+            &window_scale_option(4),
+            b"xyz",
+        );
+
+        // 1) Valid packet with 4-byte padded options and payload.
+        let parsed = TcpPacket::parse(&valid).expect("valid TCP packet must parse");
+        assert_eq!(parsed.data_offset, 24);
+        assert_eq!(parsed.options.len(), 4);
+        assert_eq!(parsed.payload, b"xyz");
+
+        // 2) data_offset < 20 (e.g., 0 or 4 => 0 or 16 bytes) must fail with InvalidData.
+        for bad_words in [0u8, 4u8] {
+            let mut pkt = valid.clone();
+            pkt[12] = bad_words << 4;
+            let err = TcpPacket::parse(&pkt).expect_err("TCP data_offset < 20 must be rejected");
+            assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+        }
+
+        // 3) options_end > packet.len() (truncated options) must fail with InvalidData.
+        let mut truncated = valid[..23].to_vec(); // claims data_offset = 24, only 23 bytes present
+        let err = TcpPacket::parse(&truncated)
+            .expect_err("TCP options_end > packet.len() must be rejected");
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+
+        // Also test max data_offset (15 * 4 = 60 bytes) on a 20-byte buffer.
+        truncated.truncate(20);
+        truncated[12] = 15 << 4;
+        let err = TcpPacket::parse(&truncated)
+            .expect_err("TCP data_offset=60 on 20-byte slice must be rejected");
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
     }
 }
