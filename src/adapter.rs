@@ -1680,20 +1680,28 @@ impl Adapter {
         }
     }
 
-    /// Bind a local UDP port so inbound datagrams to it are queued
-    pub(crate) fn bind_udp(&mut self, port: u16) -> u16 {
+    /// Bind a local UDP port so inbound datagrams to it are queued.
+    ///
+    /// Passing `0` picks a free ephemeral port (`>= MIN_EPHEMERAL_PORT`), bounded
+    /// so a saturated port table cannot spin forever.
+    pub(crate) fn bind_udp(&mut self, port: u16) -> Result<u16, std::io::Error> {
         let port = if port == 0 {
-            loop {
+            let mut chosen = None;
+            for _ in 0..4096 {
                 let p: u16 = rand::random();
-                if p >= 1024 && !self.udp_sockets.contains_key(&p) {
-                    break p;
+                if p >= MIN_EPHEMERAL_PORT && !self.udp_sockets.contains_key(&p) {
+                    chosen = Some(p);
+                    break;
                 }
             }
+            chosen.ok_or_else(|| {
+                std::io::Error::new(ErrorKind::AddrInUse, "no free local UDP port")
+            })?
         } else {
             port
         };
         self.udp_sockets.entry(port).or_default();
-        port
+        Ok(port)
     }
 
     pub(crate) fn unbind_udp(&mut self, port: u16) {
@@ -4744,7 +4752,7 @@ mod tests {
             IpAddr::V6(HOST_IP),
             IpAddr::V6(PEER_IP),
         );
-        let local_port = adapter.bind_udp(5555);
+        let local_port = adapter.bind_udp(5555).unwrap();
         assert_eq!(local_port, 5555);
 
         let total = MAX_UDP_QUEUE + 40;
@@ -4770,6 +4778,29 @@ mod tests {
             seqs, expected,
             "UDP queue must retain the newest MAX_UDP_QUEUE datagrams and drop the oldest"
         );
+    }
+
+    #[tokio::test]
+    async fn bind_udp_zero_bounds_attempts_and_errors_when_ephemeral_ports_exhausted() {
+        let (adapter_end, _test_end) = tokio::io::duplex(64 * 1024);
+        let mut adapter = Adapter::new(
+            Box::new(TestTransport(adapter_end)),
+            IpAddr::V6(HOST_IP),
+            IpAddr::V6(PEER_IP),
+        );
+
+        let chosen = adapter.bind_udp(0).expect("free table must yield a port");
+        assert!(chosen >= MIN_EPHEMERAL_PORT);
+        assert!(adapter.udp_sockets.contains_key(&chosen));
+
+        // Exhaust every ephemeral port so bind_udp(0) must terminate cleanly with AddrInUse.
+        for port in MIN_EPHEMERAL_PORT..=u16::MAX {
+            adapter.udp_sockets.entry(port).or_default();
+        }
+        let err = adapter
+            .bind_udp(0)
+            .expect_err("saturated UDP port table must return AddrInUse instead of spinning");
+        assert_eq!(err.kind(), ErrorKind::AddrInUse);
     }
 
     #[tokio::test]

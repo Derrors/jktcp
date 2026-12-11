@@ -206,7 +206,7 @@ enum HandleMessage {
     },
     BindUdp {
         port: u16,
-        res: oneshot::Sender<(u16, Arc<UdpQueue>)>,
+        res: oneshot::Sender<Result<(u16, Arc<UdpQueue>), std::io::Error>>,
     },
     UnbindUdp {
         port: u16,
@@ -587,14 +587,21 @@ impl AdapterHandle {
                                             false
                                         }
                                         HandleMessage::BindUdp { port, res } => {
-                                            let bound = adapter.bind_udp(port);
-                                            let queue = UdpQueue::new(crate::adapter::MAX_UDP_QUEUE);
-                                            if let Some(prev) =
-                                                udp_handles.insert(bound, Arc::clone(&queue))
-                                            {
-                                                prev.close();
+                                            match adapter.bind_udp(port) {
+                                                Ok(bound) => {
+                                                    let queue =
+                                                        UdpQueue::new(crate::adapter::MAX_UDP_QUEUE);
+                                                    if let Some(prev) = udp_handles
+                                                        .insert(bound, Arc::clone(&queue))
+                                                    {
+                                                        prev.close();
+                                                    }
+                                                    res.send(Ok((bound, queue))).ok();
+                                                }
+                                                Err(e) => {
+                                                    res.send(Err(e)).ok();
+                                                }
                                             }
-                                            res.send((bound, queue)).ok();
                                             false
                                         }
                                         HandleMessage::UnbindUdp { port } => {
@@ -610,11 +617,30 @@ impl AdapterHandle {
                                             data,
                                             res,
                                         } => {
-                                            let r = adapter
+                                            match adapter
                                                 .send_udp(source_port, destination_port, &data)
-                                                .await;
-                                            res.send(r).ok();
-                                            true
+                                                .await
+                                            {
+                                                Ok(()) => {
+                                                    res.send(Ok(())).ok();
+                                                    true
+                                                }
+                                                Err(e) => {
+                                                    rx.close();
+                                                    let _ = res.send(Err(std::io::Error::new(
+                                                        e.kind(),
+                                                        e.to_string(),
+                                                    )));
+                                                    fail_all(
+                                                        &e,
+                                                        &mut handles,
+                                                        &mut awaiting_connect,
+                                                        &mut pending_sends,
+                                                        &mut udp_handles,
+                                                    );
+                                                    break 'driver;
+                                                }
+                                            }
                                         }
                                         #[cfg(feature = "pcap")]
                                         HandleMessage::Pcap { path, res } => {
@@ -735,11 +761,12 @@ impl AdapterHandle {
             ));
         }
         match res_rx.await {
-            Ok((local_port, recv_queue)) => Ok(UdpSocketHandle {
+            Ok(Ok((local_port, recv_queue))) => Ok(UdpSocketHandle {
                 local_port,
                 recv_queue,
                 send_channel: self.sender.clone(),
             }),
+            Ok(Err(e)) => Err(e),
             Err(_) => Err(std::io::Error::new(
                 std::io::ErrorKind::BrokenPipe,
                 "adapter closed",
@@ -2268,5 +2295,115 @@ mod tests {
             handle2.is_closed(),
             "handle must already report is_closed() once transport EOF terminates the driver"
         );
+    }
+
+    #[tokio::test]
+    async fn send_udp_write_error_immediately_fails_all_streams_and_closes_handle() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        #[derive(Debug)]
+        struct WriteFailTransport {
+            inner: tokio::io::DuplexStream,
+            fail_next_write: Arc<AtomicBool>,
+            writes_after_arm: Arc<AtomicUsize>,
+            armed: Arc<AtomicBool>,
+        }
+        impl AsyncRead for WriteFailTransport {
+            fn poll_read(
+                mut self: Pin<&mut Self>,
+                cx: &mut std::task::Context<'_>,
+                buf: &mut tokio::io::ReadBuf<'_>,
+            ) -> Poll<std::io::Result<()>> {
+                Pin::new(&mut self.inner).poll_read(cx, buf)
+            }
+        }
+        impl AsyncWrite for WriteFailTransport {
+            fn poll_write(
+                mut self: Pin<&mut Self>,
+                cx: &mut std::task::Context<'_>,
+                buf: &[u8],
+            ) -> Poll<std::io::Result<usize>> {
+                if self.armed.load(Ordering::Acquire) {
+                    self.writes_after_arm.fetch_add(1, Ordering::AcqRel);
+                }
+                if self.fail_next_write.swap(false, Ordering::AcqRel) {
+                    return Poll::Ready(Err(std::io::Error::new(
+                        std::io::ErrorKind::BrokenPipe,
+                        "simulated transport write failure",
+                    )));
+                }
+                Pin::new(&mut self.inner).poll_write(cx, buf)
+            }
+            fn poll_flush(
+                mut self: Pin<&mut Self>,
+                cx: &mut std::task::Context<'_>,
+            ) -> Poll<std::io::Result<()>> {
+                Pin::new(&mut self.inner).poll_flush(cx)
+            }
+            fn poll_shutdown(
+                mut self: Pin<&mut Self>,
+                cx: &mut std::task::Context<'_>,
+            ) -> Poll<std::io::Result<()>> {
+                Pin::new(&mut self.inner).poll_shutdown(cx)
+            }
+        }
+
+        let (adapter_end, device_end) = tokio::io::duplex(64 * 1024);
+        // Keep the fake device alive so the transport read side never hits EOF on its own.
+        spawn_fake_device(device_end, vec![PEER_PORT]);
+        let fail_next_write = Arc::new(AtomicBool::new(false));
+        let armed = Arc::new(AtomicBool::new(false));
+        let writes_after_arm = Arc::new(AtomicUsize::new(0));
+        let mut handle = Adapter::new(
+            Box::new(WriteFailTransport {
+                inner: adapter_end,
+                fail_next_write: Arc::clone(&fail_next_write),
+                writes_after_arm: Arc::clone(&writes_after_arm),
+                armed: Arc::clone(&armed),
+            }),
+            IpAddr::V6(HOST_IP),
+            IpAddr::V6(PEER_IP),
+        )
+        .to_async_handle();
+
+        let mut live_tcp = handle.connect(PEER_PORT).await.unwrap();
+        let udp_sender = handle.bind_udp(0).await.unwrap();
+        let udp_waiter = handle.bind_udp(0).await.unwrap();
+        let udp_recv_task = tokio::spawn(async move { udp_waiter.recv().await });
+
+        // Fail exactly the UDP send write once; if `SendUdp` did not immediately
+        // `fail_all` and exit the driver, the next loop's `write_buffer_flush`
+        // would retry the queued packet and keep the driver alive.
+        armed.store(true, Ordering::Release);
+        fail_next_write.store(true, Ordering::Release);
+        let send_err = udp_sender
+            .send_to(9000, b"boom".to_vec())
+            .await
+            .expect_err("UDP send on broken transport must fail");
+        assert_eq!(send_err.kind(), std::io::ErrorKind::BrokenPipe);
+
+        // Immediately fail all sibling handles and stop the driver without retrying writes.
+        assert!(
+            handle.is_closed(),
+            "SendUdp write error must immediately close the driver"
+        );
+        assert_eq!(
+            writes_after_arm.load(Ordering::Acquire),
+            1,
+            "driver must exit immediately instead of retrying the failed outbox write"
+        );
+        let mut buf = [0u8; 16];
+        let tcp_err = tokio::time::timeout(Duration::from_secs(2), live_tcp.read(&mut buf))
+            .await
+            .expect("live TCP stream must fail immediately on SendUdp transport error")
+            .unwrap_err();
+        assert_eq!(tcp_err.kind(), std::io::ErrorKind::BrokenPipe);
+
+        let udp_err = tokio::time::timeout(Duration::from_secs(2), udp_recv_task)
+            .await
+            .expect("waiting UDP socket must fail immediately on SendUdp transport error")
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(udp_err.kind(), std::io::ErrorKind::BrokenPipe);
     }
 }
