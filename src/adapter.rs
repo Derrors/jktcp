@@ -1837,7 +1837,7 @@ impl Adapter {
                     let mut advanced = false;
                     let mut any_retransmitted = false;
                     let mut rtt_sample = None;
-                    while let Some(seg) = state.unacked.front() {
+                    while let Some(seg) = state.unacked.front_mut() {
                         let seg_end = seg.seq.wrapping_add(seg.data.len() as u32);
                         if seq_lte(seg_end, ack_num) {
                             let popped = state.unacked.pop_front().unwrap();
@@ -1853,6 +1853,22 @@ impl Adapter {
                                 rtt_sample = Some(popped.first_sent_at.elapsed());
                             }
                             advanced = true;
+                        } else if seq_lt(seg.seq, ack_num) {
+                            // Partial-segment ACK: the peer acknowledged a prefix
+                            // of the head segment. Trim the acknowledged bytes so
+                            // `bytes_in_flight`, `last_ack_seen`, RTO, and
+                            // fast-retransmit advance on the remaining tail.
+                            let acked = ack_num.wrapping_sub(seg.seq) as usize;
+                            seg.seq = ack_num;
+                            seg.data = Arc::from(&seg.data[acked..]);
+                            state.bytes_in_flight = state.bytes_in_flight.saturating_sub(acked);
+                            if seg.retries > 0 {
+                                any_retransmitted = true;
+                            } else {
+                                rtt_sample = Some(seg.first_sent_at.elapsed());
+                            }
+                            advanced = true;
+                            break;
                         } else {
                             break;
                         }
@@ -4937,6 +4953,191 @@ mod tests {
                 .is_err(),
             "full ACK exiting fast recovery must not emit spurious retransmissions"
         );
+    }
+
+    #[tokio::test]
+    async fn partial_segment_ack_trims_head_segment_advances_window_and_retransmits_only_unacked_tail()
+     {
+        let (adapter_end, test_end) = tokio::io::duplex(1 << 18);
+        let (mut test_rx, mut test_tx) = tokio::io::split(test_end);
+        let mut adapter = Adapter::new(
+            Box::new(TestTransport(adapter_end)),
+            IpAddr::V6(HOST_IP),
+            IpAddr::V6(PEER_IP),
+        );
+        adapter.set_mss(100);
+        adapter.set_send_window(200);
+
+        let hp = handshake(&mut adapter, &mut test_rx, &mut test_tx).await;
+        let payload: Vec<u8> = (0..250usize).map(|i| ((i % 251) + 1) as u8).collect();
+        adapter.queue_send(&payload, hp).unwrap();
+        adapter.write_buffer_flush().await.unwrap();
+
+        let seg1 = read_pkt(&mut test_rx).await;
+        let seg2 = read_pkt(&mut test_rx).await;
+        let s0 = seg1.sequence_number;
+        assert_eq!(seg1.payload, payload[0..100]);
+        assert_eq!(seg2.sequence_number, s0.wrapping_add(100));
+        assert_eq!(seg2.payload, payload[100..200]);
+        assert_eq!(adapter.states[&hp].bytes_in_flight, 200);
+        assert_eq!(adapter.states[&hp].write_buffer.len(), 50);
+
+        let send_ack = |ack_num: u32| {
+            peer_ipv6_pkt(
+                hp,
+                PEER_DATA_ISN,
+                ack_num,
+                TcpFlags {
+                    ack: true,
+                    ..Default::default()
+                },
+                &[],
+            )
+        };
+
+        // 1) Partial-segment ACK for first 40 bytes of seg1: trims head, shrinks bytes_in_flight,
+        //    and frees 40 bytes of send_window so queued data advances immediately.
+        test_tx
+            .write_all(&send_ack(s0.wrapping_add(40)))
+            .await
+            .unwrap();
+        adapter.process_incoming().await.unwrap();
+        {
+            let st = &adapter.states[&hp];
+            assert_eq!(st.unacked.len(), 2);
+            assert_eq!(st.unacked[0].seq, s0.wrapping_add(40));
+            assert_eq!(st.unacked[0].data.as_ref(), &payload[40..100]);
+            assert_eq!(st.bytes_in_flight, 160);
+            assert_eq!(st.last_ack_seen, s0.wrapping_add(40));
+            assert_eq!(st.dup_acks, 0);
+        }
+
+        adapter.write_buffer_flush().await.unwrap();
+        let seg3 = tokio::time::timeout(Duration::from_millis(100), read_pkt(&mut test_rx))
+            .await
+            .expect("freed 40 bytes of send_window must emit seg3");
+        assert_eq!(seg3.sequence_number, s0.wrapping_add(200));
+        assert_eq!(seg3.payload, payload[200..240]);
+        assert_eq!(adapter.states[&hp].bytes_in_flight, 200);
+
+        // 2) Three duplicate ACKs at `s0 + 40` fast-retransmit ONLY the remaining 60-byte tail.
+        for _ in 0..DUP_ACK_THRESHOLD {
+            test_tx
+                .write_all(&send_ack(s0.wrapping_add(40)))
+                .await
+                .unwrap();
+        }
+        adapter.process_incoming().await.unwrap();
+        adapter.flush_outbox().await.unwrap();
+        let rtx1 = tokio::time::timeout(Duration::from_millis(100), read_pkt(&mut test_rx))
+            .await
+            .expect("3 dup-ACKs at trimmed head seq must fast-retransmit unacked tail");
+        assert_eq!(rtx1.sequence_number, s0.wrapping_add(40));
+        assert_eq!(rtx1.payload, payload[40..100]);
+
+        // 3) ACK at `s0 + 150` finishes seg1 AND acknowledges the first 50 bytes of seg2;
+        //    still in fast recovery (`s0 + 150 < s0 + 240`), so NewReno retransmits ONLY seg2's tail.
+        test_tx
+            .write_all(&send_ack(s0.wrapping_add(150)))
+            .await
+            .unwrap();
+        adapter.process_incoming().await.unwrap();
+        adapter.flush_outbox().await.unwrap();
+        {
+            let st = &adapter.states[&hp];
+            assert_eq!(st.unacked.len(), 2);
+            assert_eq!(st.unacked[0].seq, s0.wrapping_add(150));
+            assert_eq!(st.unacked[0].data.as_ref(), &payload[150..200]);
+            assert_eq!(st.bytes_in_flight, 90);
+        }
+        let rtx2 = tokio::time::timeout(Duration::from_millis(100), read_pkt(&mut test_rx))
+            .await
+            .expect("NewReno partial ACK must retransmit trimmed seg2 tail");
+        assert_eq!(rtx2.sequence_number, s0.wrapping_add(150));
+        assert_eq!(rtx2.payload, payload[150..200]);
+
+        // 4) Flush final 10 bytes and cumulatively ACK everything.
+        adapter.write_buffer_flush().await.unwrap();
+        let seg4 = read_pkt(&mut test_rx).await;
+        assert_eq!(seg4.sequence_number, s0.wrapping_add(240));
+        assert_eq!(seg4.payload, payload[240..250]);
+
+        test_tx
+            .write_all(&send_ack(s0.wrapping_add(250)))
+            .await
+            .unwrap();
+        adapter.process_incoming().await.unwrap();
+        assert!(adapter.states[&hp].unacked.is_empty());
+        assert_eq!(adapter.states[&hp].bytes_in_flight, 0);
+        assert_eq!(adapter.states[&hp].fast_recovery_end, None);
+    }
+
+    #[tokio::test]
+    async fn partial_segment_ack_wraps_cleanly_across_u32_max() {
+        let (adapter_end, test_end) = tokio::io::duplex(1 << 18);
+        let (mut test_rx, mut test_tx) = tokio::io::split(test_end);
+        let mut adapter = Adapter::new(
+            Box::new(TestTransport(adapter_end)),
+            IpAddr::V6(HOST_IP),
+            IpAddr::V6(PEER_IP),
+        );
+        adapter.set_mss(100);
+
+        let hp = handshake(&mut adapter, &mut test_rx, &mut test_tx).await;
+        let start_seq = u32::MAX - 39; // 40 bytes before wrap, 60 bytes after wrap
+        {
+            let st = adapter.states.get_mut(&hp).unwrap();
+            st.seq = start_seq;
+            st.last_ack_seen = start_seq;
+        }
+        let payload: Vec<u8> = (0..100u8).collect();
+        adapter.queue_send(&payload, hp).unwrap();
+        adapter.write_buffer_flush().await.unwrap();
+        let seg = read_pkt(&mut test_rx).await;
+        assert_eq!(seg.sequence_number, start_seq);
+
+        // Acknowledge 50 bytes crossing u32::MAX -> 0 (new head seq = 10).
+        let partial_ack = start_seq.wrapping_add(50);
+        assert_eq!(partial_ack, 10);
+        test_tx
+            .write_all(&peer_ipv6_pkt(
+                hp,
+                PEER_DATA_ISN,
+                partial_ack,
+                TcpFlags {
+                    ack: true,
+                    ..Default::default()
+                },
+                &[],
+            ))
+            .await
+            .unwrap();
+        adapter.process_incoming().await.unwrap();
+        {
+            let st = &adapter.states[&hp];
+            assert_eq!(st.unacked.len(), 1);
+            assert_eq!(st.unacked[0].seq, 10);
+            assert_eq!(st.unacked[0].data.as_ref(), &payload[50..100]);
+            assert_eq!(st.bytes_in_flight, 50);
+        }
+
+        // Complete the remaining 50 bytes (final ack = 60).
+        test_tx
+            .write_all(&peer_ipv6_pkt(
+                hp,
+                PEER_DATA_ISN,
+                start_seq.wrapping_add(100),
+                TcpFlags {
+                    ack: true,
+                    ..Default::default()
+                },
+                &[],
+            ))
+            .await
+            .unwrap();
+        adapter.process_incoming().await.unwrap();
+        assert!(adapter.states[&hp].unacked.is_empty());
+        assert_eq!(adapter.states[&hp].bytes_in_flight, 0);
     }
 
     #[tokio::test]
