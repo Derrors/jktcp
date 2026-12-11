@@ -513,6 +513,7 @@ impl AdapterHandle {
                     }
                 }
                 if let Some(e) = flush_err {
+                    rx.close();
                     fail_all(
                         &e,
                         &mut handles,
@@ -621,6 +622,7 @@ impl AdapterHandle {
                                             true
                                         }
                                         HandleMessage::Die { done } => {
+                                            rx.close();
                                             let err = std::io::Error::new(
                                                 std::io::ErrorKind::BrokenPipe,
                                                 "adapter closed",
@@ -663,6 +665,7 @@ impl AdapterHandle {
 
                     r = adapter.process_incoming() => {
                         if let Err(e) = r {
+                            rx.close();
                             fail_all(
                                 &e,
                                 &mut handles,
@@ -709,6 +712,12 @@ impl AdapterHandle {
     /// The remote (device) IP of the tunnel.
     pub fn peer_ip(&self) -> IpAddr {
         self.peer_ip
+    }
+
+    /// Returns `true` once the background adapter driver has stopped (due to
+    /// [`AdapterHandle::close`], transport EOF/error, or task exit).
+    pub fn is_closed(&self) -> bool {
+        self.sender.is_closed()
     }
 
     /// Bind a local UDP port for connectionless send/receive. Pass 0 to let
@@ -2195,6 +2204,69 @@ mod tests {
                 .unwrap()
                 .unwrap_err();
             assert_eq!(udp_err.kind(), std::io::ErrorKind::BrokenPipe);
+            assert!(
+                handle.is_closed(),
+                "handle must report closed after driver exits on write_timeout"
+            );
         }
+    }
+
+    #[tokio::test]
+    async fn adapter_handle_is_closed_tracks_close_and_transport_eof() {
+        // 1) Explicit close transitions both the handle and its clones immediately.
+        let mut handle = handle_over_fake_device(vec![PEER_PORT]);
+        let clone = handle.clone();
+        assert!(!handle.is_closed());
+        assert!(!clone.is_closed());
+
+        handle.close().await.unwrap();
+        assert!(handle.is_closed(), "closed handle must report is_closed()");
+        assert!(
+            clone.is_closed(),
+            "clones must observe is_closed() immediately after close()"
+        );
+
+        // 2) Transport EOF kills the driver and marks the handle closed before
+        //    the stream reader even sees the resulting failure.
+        let (adapter_end, device_end) = tokio::io::duplex(64 * 1024);
+        let (mut dev_rx, mut dev_tx) = tokio::io::split(device_end);
+        let peer_task = tokio::spawn(async move {
+            let syn = read_pkt(&mut dev_rx).await;
+            let syn_ack = peer_ipv6_pkt_from(
+                syn.destination_port,
+                syn.source_port,
+                5000,
+                syn.sequence_number.wrapping_add(1),
+                TcpFlags {
+                    syn: true,
+                    ack: true,
+                    ..Default::default()
+                },
+                &[],
+            );
+            dev_tx.write_all(&syn_ack).await.unwrap();
+            let _ack = read_pkt(&mut dev_rx).await;
+            // Drop both halves to simulate abrupt tunnel EOF.
+        });
+        let mut handle2 = Adapter::new(
+            Box::new(TestTransport(adapter_end)),
+            IpAddr::V6(HOST_IP),
+            IpAddr::V6(PEER_IP),
+        )
+        .to_async_handle();
+        assert!(!handle2.is_closed());
+
+        let mut stream = handle2.connect(PEER_PORT).await.unwrap();
+        peer_task.await.unwrap();
+        let mut buf = [0u8; 16];
+        let err = tokio::time::timeout(Duration::from_secs(2), stream.read(&mut buf))
+            .await
+            .expect("stream read must fail promptly on transport EOF")
+            .unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::UnexpectedEof);
+        assert!(
+            handle2.is_closed(),
+            "handle must already report is_closed() once transport EOF terminates the driver"
+        );
     }
 }
