@@ -199,6 +199,10 @@ enum HandleMessage {
     Close {
         host_port: u16,
     },
+    ShutdownWrite {
+        host_port: u16,
+        res: oneshot::Sender<Result<(), std::io::Error>>,
+    },
     Send {
         host_port: u16,
         data: Vec<u8>,
@@ -458,6 +462,9 @@ impl AdapterHandle {
                                     reader_wake: Arc::clone(&driver_wake),
                                     eof: false,
                                     closed: false,
+                                    write_shutdown: false,
+                                    shutdown_done: false,
+                                    shutdown_rx: None,
                                     read_buffer: Vec::new(),
                                     pending_writes: VecDeque::new(),
                                     pending_write_bytes: 0,
@@ -567,6 +574,14 @@ impl AdapterHandle {
                                                     .or_insert_with(Instant::now);
                                             }
                                             false
+                                        }
+                                        HandleMessage::ShutdownWrite { host_port, res } => {
+                                            // Do NOT remove from `handles`: the read half stays open
+                                            // across `FinWait1` / `FinWait2` until the peer sends its
+                                            // FIN or `StreamHandle` is dropped (`HandleMessage::Close`).
+                                            let r = adapter.begin_shutdown_write(host_port);
+                                            let _ = res.send(r);
+                                            true
                                         }
                                         HandleMessage::Send {
                                             host_port,
@@ -876,6 +891,13 @@ pub struct StreamHandle {
     /// `close()` followed by `Drop`), which could accidentally close a later
     /// connection that reused `host_port`.
     closed: bool,
+    /// Set once `poll_shutdown` initiates a write-half close (`FIN_WAIT_1`/`2`);
+    /// subsequent writes fail with `BrokenPipe` while reads remain open.
+    write_shutdown: bool,
+    /// Set once `poll_shutdown` completes successfully so repeat calls are idempotent.
+    shutdown_done: bool,
+    /// In-flight acknowledgement from the driver for `HandleMessage::ShutdownWrite`.
+    shutdown_rx: Option<oneshot::Receiver<Result<(), std::io::Error>>>,
 
     read_buffer: Vec<u8>,
     pending_writes: VecDeque<(usize, oneshot::Receiver<Result<(), std::io::Error>>)>,
@@ -1009,10 +1031,14 @@ impl AsyncWrite for StreamHandle {
             return Poll::Ready(Err(e));
         }
 
-        if self.closed {
+        if self.closed || self.write_shutdown {
             return Poll::Ready(Err(std::io::Error::new(
                 std::io::ErrorKind::BrokenPipe,
-                "stream closed",
+                if self.closed {
+                    "stream closed"
+                } else {
+                    "stream write half shut down"
+                },
             )));
         }
 
@@ -1067,10 +1093,60 @@ impl AsyncWrite for StreamHandle {
     }
 
     fn poll_shutdown(
-        self: std::pin::Pin<&mut Self>,
+        mut self: std::pin::Pin<&mut Self>,
         cx: &mut std::task::Context<'_>,
     ) -> std::task::Poll<Result<(), std::io::Error>> {
-        self.poll_flush(cx)
+        if let Err(e) = self.reap_pending_writes(cx) {
+            return Poll::Ready(Err(e));
+        }
+        if !self.pending_writes.is_empty() {
+            return Poll::Pending;
+        }
+        if self.shutdown_done {
+            return Poll::Ready(Ok(()));
+        }
+        if self.closed {
+            return Poll::Ready(Err(std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "stream closed",
+            )));
+        }
+        if self.shutdown_rx.is_none() {
+            self.write_shutdown = true;
+            let (tx, rx) = oneshot::channel();
+            if self
+                .send_channel
+                .send(HandleMessage::ShutdownWrite {
+                    host_port: self.host_port,
+                    res: tx,
+                })
+                .is_err()
+            {
+                return Poll::Ready(Err(std::io::Error::new(
+                    std::io::ErrorKind::BrokenPipe,
+                    "channel closed",
+                )));
+            }
+            self.shutdown_rx = Some(rx);
+        }
+        let rx = self.shutdown_rx.as_mut().unwrap();
+        match Pin::new(rx).poll(cx) {
+            Poll::Ready(Ok(res)) => {
+                self.shutdown_rx = None;
+                if res.is_ok() {
+                    self.shutdown_done = true;
+                }
+                Poll::Ready(res)
+            }
+            Poll::Ready(Err(_canceled)) => {
+                self.shutdown_rx = None;
+                Poll::Ready(Err(std::io::Error::new(
+                    std::io::ErrorKind::BrokenPipe,
+                    "channel closed",
+                )))
+            }
+            Poll::Pending => Poll::Pending,
+        }
     }
 }
 
@@ -2405,5 +2481,311 @@ mod tests {
             .unwrap()
             .unwrap_err();
         assert_eq!(udp_err.kind(), std::io::ErrorKind::BrokenPipe);
+    }
+
+    #[tokio::test]
+    async fn stream_handle_poll_shutdown_half_closes_write_side_while_keeping_read_side_open() {
+        let (adapter_end, device_end) = tokio::io::duplex(1 << 18);
+        let (mut dev_rx, mut dev_tx) = tokio::io::split(device_end);
+
+        let peer_task = tokio::spawn(async move {
+            // 1) 3-way handshake.
+            let syn = read_pkt(&mut dev_rx).await;
+            assert!(syn.flags.syn);
+            let hp = syn.source_port;
+            let mut peer_ack = syn.sequence_number.wrapping_add(1);
+            let mut peer_seq = PEER_ISN;
+
+            dev_tx
+                .write_all(&peer_ipv6_pkt(
+                    hp,
+                    peer_seq,
+                    peer_ack,
+                    TcpFlags {
+                        syn: true,
+                        ack: true,
+                        ..Default::default()
+                    },
+                    &[],
+                ))
+                .await
+                .unwrap();
+            peer_seq = peer_seq.wrapping_add(1);
+            let _hs_ack = read_pkt(&mut dev_rx).await;
+
+            // 2) Receive request data, ACK it, then wait explicitly for our TCP FIN.
+            let mut received_req = Vec::new();
+            let mut saw_fin = false;
+            while !saw_fin {
+                let pkt = tokio::time::timeout(Duration::from_secs(2), read_pkt(&mut dev_rx))
+                    .await
+                    .expect("expected request bytes or FIN after poll_shutdown");
+                if !pkt.payload.is_empty() {
+                    assert_eq!(pkt.sequence_number, peer_ack);
+                    received_req.extend_from_slice(&pkt.payload);
+                    peer_ack = peer_ack.wrapping_add(pkt.payload.len() as u32);
+                }
+                if pkt.flags.fin {
+                    assert_eq!(
+                        pkt.sequence_number.wrapping_add(pkt.payload.len() as u32),
+                        peer_ack
+                    );
+                    peer_ack = peer_ack.wrapping_add(1);
+                    saw_fin = true;
+                }
+                // ACK every request segment and the FIN (`FinWait1 -> FinWait2`).
+                dev_tx
+                    .write_all(&peer_ipv6_pkt(
+                        hp,
+                        peer_seq,
+                        peer_ack,
+                        TcpFlags {
+                            ack: true,
+                            ..Default::default()
+                        },
+                        &[],
+                    ))
+                    .await
+                    .unwrap();
+            }
+            assert_eq!(received_req, b"GET /status HTTP/1.1\r\n\r\n");
+
+            // 3) After client half-closed and entered `FinWait2`, send a 2-chunk HTTP response
+            //    and confirm the client still ACKs incoming data and our eventual FIN.
+            let part1 = b"HTTP/1.1 200 OK\r\n\r\n";
+            dev_tx
+                .write_all(&peer_ipv6_pkt(
+                    hp,
+                    peer_seq,
+                    peer_ack,
+                    TcpFlags {
+                        psh: true,
+                        ack: true,
+                        ..Default::default()
+                    },
+                    part1,
+                ))
+                .await
+                .unwrap();
+            peer_seq = peer_seq.wrapping_add(part1.len() as u32);
+            let ack1 = tokio::time::timeout(Duration::from_secs(2), read_pkt(&mut dev_rx))
+                .await
+                .expect("client must ACK data received in FinWait2");
+            assert!(ack1.flags.ack && !ack1.flags.fin);
+            assert_eq!(ack1.acknowledgment_number, peer_seq);
+
+            let part2 = b"{\"ready\":true}";
+            dev_tx
+                .write_all(&peer_ipv6_pkt(
+                    hp,
+                    peer_seq,
+                    peer_ack,
+                    TcpFlags {
+                        psh: true,
+                        fin: true,
+                        ack: true,
+                        ..Default::default()
+                    },
+                    part2,
+                ))
+                .await
+                .unwrap();
+            peer_seq = peer_seq.wrapping_add(part2.len() as u32 + 1);
+            let ack2 = tokio::time::timeout(Duration::from_secs(2), read_pkt(&mut dev_rx))
+                .await
+                .expect("client must ACK peer FIN in FinWait2");
+            assert!(ack2.flags.ack && !ack2.flags.fin);
+            assert_eq!(ack2.acknowledgment_number, peer_seq);
+
+            // 4) Dropping the StreamHandle afterward must NOT emit a second FIN.
+            let extra =
+                tokio::time::timeout(Duration::from_millis(80), read_pkt(&mut dev_rx)).await;
+            assert!(
+                extra.is_err(),
+                "must not emit a duplicate FIN after half-close + drop, got: {extra:?}"
+            );
+        });
+
+        let mut handle = Adapter::new(
+            Box::new(TestTransport(adapter_end)),
+            IpAddr::V6(HOST_IP),
+            IpAddr::V6(PEER_IP),
+        )
+        .to_async_handle();
+        let mut stream = handle.connect(PEER_PORT).await.unwrap();
+
+        stream
+            .write_all(b"GET /status HTTP/1.1\r\n\r\n")
+            .await
+            .unwrap();
+        stream.shutdown().await.unwrap();
+        // Repeat shutdown must be idempotent and not emit another FIN.
+        stream.shutdown().await.unwrap();
+
+        // Further writes must fail with BrokenPipe while reads stay open.
+        let write_err = stream
+            .write_all(b"after-shutdown")
+            .await
+            .expect_err("write after poll_shutdown must fail");
+        assert_eq!(write_err.kind(), std::io::ErrorKind::BrokenPipe);
+
+        let mut resp = Vec::new();
+        tokio::time::timeout(Duration::from_secs(2), stream.read_to_end(&mut resp))
+            .await
+            .expect("read_to_end must complete cleanly after write half-close")
+            .unwrap();
+        assert_eq!(resp, b"HTTP/1.1 200 OK\r\n\r\n{\"ready\":true}");
+
+        drop(stream);
+        peer_task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn stream_handle_poll_shutdown_reopens_receive_window_in_fin_wait2() {
+        let (adapter_end, device_end) = tokio::io::duplex(1 << 18);
+        let (mut dev_rx, mut dev_tx) = tokio::io::split(device_end);
+        // With STREAM_CHANNEL_DEPTH=4 and recv_window=2048, sending 12 KiB in 2 KiB bursts fills
+        // all 4 stream channel slots (8 KiB) plus the 2 KiB read_buffer (10 KiB) so the window
+        // MUST close to 0 and reopen in FinWait2 for the final 2 KiB to arrive.
+        let total_payload: Vec<u8> = (0..12 * 1024usize).map(|i| (i % 251) as u8).collect();
+        let peer_payload = total_payload.clone();
+        let zero_win_seen = Arc::new(Notify::new());
+        let zero_win_peer = Arc::clone(&zero_win_seen);
+
+        let peer_task = tokio::spawn(async move {
+            let syn = read_pkt(&mut dev_rx).await;
+            let hp = syn.source_port;
+            let mut peer_ack = syn.sequence_number.wrapping_add(1);
+            let mut peer_seq = PEER_ISN;
+
+            dev_tx
+                .write_all(&peer_ipv6_pkt(
+                    hp,
+                    peer_seq,
+                    peer_ack,
+                    TcpFlags {
+                        syn: true,
+                        ack: true,
+                        ..Default::default()
+                    },
+                    &[],
+                ))
+                .await
+                .unwrap();
+            peer_seq = peer_seq.wrapping_add(1);
+            let _hs_ack = read_pkt(&mut dev_rx).await;
+
+            // Wait for client's FIN and ACK it to enter FinWait2.
+            let fin = tokio::time::timeout(Duration::from_secs(2), read_pkt(&mut dev_rx))
+                .await
+                .expect("client must send FIN on shutdown");
+            assert!(fin.flags.fin);
+            peer_ack = fin.sequence_number.wrapping_add(1);
+            dev_tx
+                .write_all(&peer_ipv6_pkt(
+                    hp,
+                    peer_seq,
+                    peer_ack,
+                    TcpFlags {
+                        ack: true,
+                        ..Default::default()
+                    },
+                    &[],
+                ))
+                .await
+                .unwrap();
+
+            let mut offset = 0usize;
+            let mut win = 2048usize;
+            let mut in_flight = 0usize;
+            let mut saw_zero_window = false;
+            while offset < peer_payload.len() {
+                while offset < peer_payload.len() && in_flight < win {
+                    let n = (peer_payload.len() - offset).min(1024).min(win - in_flight);
+                    let chunk = &peer_payload[offset..offset + n];
+                    dev_tx
+                        .write_all(&peer_ipv6_pkt(
+                            hp,
+                            peer_seq,
+                            peer_ack,
+                            TcpFlags {
+                                psh: true,
+                                ack: true,
+                                ..Default::default()
+                            },
+                            chunk,
+                        ))
+                        .await
+                        .unwrap();
+                    peer_seq = peer_seq.wrapping_add(n as u32);
+                    offset += n;
+                    in_flight += n;
+                }
+                let ack = tokio::time::timeout(Duration::from_secs(2), read_pkt(&mut dev_rx))
+                    .await
+                    .expect("client must emit ACK / window update in FinWait2");
+                let acked = ack
+                    .acknowledgment_number
+                    .wrapping_sub(peer_seq.wrapping_sub(in_flight as u32))
+                    as usize;
+                in_flight = in_flight.saturating_sub(acked);
+                win = ack.window_size as usize;
+                if win == 0 && !saw_zero_window {
+                    saw_zero_window = true;
+                    zero_win_peer.notify_one();
+                }
+            }
+            assert!(
+                saw_zero_window,
+                "fixture must exercise zero-window closure and reopen in FinWait2"
+            );
+            // Send peer FIN and wait for the client's final ACK before closing the duplex.
+            dev_tx
+                .write_all(&peer_ipv6_pkt(
+                    hp,
+                    peer_seq,
+                    peer_ack,
+                    TcpFlags {
+                        fin: true,
+                        ack: true,
+                        ..Default::default()
+                    },
+                    &[],
+                ))
+                .await
+                .unwrap();
+            peer_seq = peer_seq.wrapping_add(1);
+            loop {
+                let ack = tokio::time::timeout(Duration::from_secs(2), read_pkt(&mut dev_rx))
+                    .await
+                    .expect("client must ACK peer FIN in FinWait2");
+                if ack.acknowledgment_number == peer_seq {
+                    break;
+                }
+            }
+        });
+
+        let mut adapter = Adapter::new(
+            Box::new(TestTransport(adapter_end)),
+            IpAddr::V6(HOST_IP),
+            IpAddr::V6(PEER_IP),
+        );
+        adapter.set_recv_window(2048);
+        let mut handle = adapter.to_async_handle();
+        let mut stream = handle.connect(PEER_PORT).await.unwrap();
+
+        stream.shutdown().await.unwrap();
+        // Wait deterministically until the peer observes window == 0 in FinWait2 before draining.
+        tokio::time::timeout(Duration::from_secs(2), zero_win_seen.notified())
+            .await
+            .expect("peer must observe zero receive window in FinWait2");
+
+        let mut got = Vec::new();
+        tokio::time::timeout(Duration::from_secs(3), stream.read_to_end(&mut got))
+            .await
+            .expect("window reopen in FinWait2 must let full 12 KiB response complete")
+            .unwrap();
+        assert_eq!(got, total_payload);
+        peer_task.await.unwrap();
     }
 }

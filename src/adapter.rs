@@ -267,6 +267,17 @@ struct ConnectionState {
     /// writes are accepted.
     closing: bool,
 
+    /// Local write-half shutdown was requested (`StreamHandle::poll_shutdown`).
+    /// Remaining `write_buffer` bytes and `unacked` segments still drain before
+    /// the FIN is sent, after which the connection transitions to `FinWait1` /
+    /// `FinWait2` while keeping the read half open.
+    shutdown_write: bool,
+
+    /// Retransmission tracking for the FIN sent on entering `FinWait1`.
+    fin_sent_at: Option<Instant>,
+    fin_first_sent_at: Option<Instant>,
+    fin_retries: u32,
+
     /// When `closing` was first entered, so a connection stuck behind a closed
     /// peer window (`peer_window == 0`) cannot linger forever.
     closing_since: Option<Instant>,
@@ -290,7 +301,21 @@ struct ConnectionState {
 pub(crate) enum ConnectionStatus {
     WaitingForSyn,
     Connected,
+    /// Local FIN has been transmitted (consuming 1 sequence number) and we are
+    /// awaiting the peer's ACK of that FIN. Inbound data and peer FIN are still
+    /// accepted.
+    FinWait1,
+    /// Peer acknowledged our FIN; write half is closed while the read half
+    /// remains open until the peer sends its FIN or the stream is closed.
+    FinWait2,
     Error(ErrorKind),
+}
+
+impl ConnectionStatus {
+    /// True while the connection may still receive peer data, ACKs, and FINs.
+    fn is_open_for_recv(&self) -> bool {
+        matches!(self, Self::Connected | Self::FinWait1 | Self::FinWait2)
+    }
 }
 
 impl ConnectionState {
@@ -317,6 +342,10 @@ impl ConnectionState {
             zwp_sent_at: None,
             zwp_probes: 0,
             closing: false,
+            shutdown_write: false,
+            fin_sent_at: None,
+            fin_first_sent_at: None,
+            fin_retries: 0,
             closing_since: None,
             window_closed: false,
             peer_mss: None,
@@ -336,6 +365,8 @@ impl ConnectionState {
         self.write_buffer.clear();
         self.pending_ack = false;
         self.fast_recovery_end = None;
+        self.fin_sent_at = None;
+        self.fin_first_sent_at = None;
         self.clear_persist();
     }
 
@@ -697,7 +728,9 @@ impl Adapter {
             };
 
             match status {
-                ConnectionStatus::Connected => {
+                ConnectionStatus::Connected
+                | ConnectionStatus::FinWait1
+                | ConnectionStatus::FinWait2 => {
                     self.pending_connects.remove(&hp);
                     outcomes.push(ConnectOutcome {
                         host_port: hp,
@@ -772,26 +805,39 @@ impl Adapter {
         };
 
         for state in self.states.values() {
-            if state.status != ConnectionStatus::Connected {
-                continue;
-            }
-            if let Some(seg) = state.unacked.front() {
-                let rto_at = seg.sent_at + state.rto;
-                let budget_at = seg.first_sent_at + RETRANSMIT_BUDGET;
-                consider(rto_at.min(budget_at));
-            } else if state.peer_window == 0 && !state.write_buffer.is_empty() {
-                // Zero-window persist timer: once armed, fire at `at + zwp_interval()`;
-                // if not armed yet, wake immediately so `check_persist` arms it.
-                let due = match state.zwp_sent_at {
-                    Some(at) => at + state.zwp_interval(),
-                    None => Instant::now(),
-                };
-                consider(due);
-            }
-            if state.closing
-                && let Some(since) = state.closing_since
-            {
-                consider(since + self.close_timeout);
+            match state.status {
+                ConnectionStatus::Connected => {
+                    if let Some(seg) = state.unacked.front() {
+                        let rto_at = seg.sent_at + state.rto;
+                        let budget_at = seg.first_sent_at + RETRANSMIT_BUDGET;
+                        consider(rto_at.min(budget_at));
+                    } else if state.peer_window == 0 && !state.write_buffer.is_empty() {
+                        // Zero-window persist timer: once armed, fire at `at + zwp_interval()`;
+                        // if not armed yet, wake immediately so `check_persist` arms it.
+                        let due = match state.zwp_sent_at {
+                            Some(at) => at + state.zwp_interval(),
+                            None => Instant::now(),
+                        };
+                        consider(due);
+                    }
+                    if state.closing
+                        && let Some(since) = state.closing_since
+                    {
+                        consider(since + self.close_timeout);
+                    }
+                }
+                ConnectionStatus::FinWait1 => {
+                    if let (Some(sent_at), Some(first_sent_at)) =
+                        (state.fin_sent_at, state.fin_first_sent_at)
+                    {
+                        let rto_at = sent_at + state.rto;
+                        let budget_at = first_sent_at + RETRANSMIT_BUDGET;
+                        consider(rto_at.min(budget_at));
+                    }
+                }
+                ConnectionStatus::WaitingForSyn
+                | ConnectionStatus::FinWait2
+                | ConnectionStatus::Error(_) => {}
             }
         }
 
@@ -860,7 +906,7 @@ impl Adapter {
             .states
             .iter()
             .filter(|(_, s)| {
-                if !s.window_closed || s.status != ConnectionStatus::Connected {
+                if !s.window_closed || !s.status.is_open_for_recv() {
                     return false;
                 }
                 let free = self.recv_window.saturating_sub(s.read_buffer.len());
@@ -944,6 +990,93 @@ impl Adapter {
         }
     }
 
+    /// Initiate a TCP write-half close (`shutdown(SHUT_WR)`) for `host_port`
+    /// while keeping the read half open.
+    ///
+    /// If `write_buffer` and `unacked` are already empty, queues the FIN
+    /// immediately and transitions to [`ConnectionStatus::FinWait1`]; otherwise
+    /// marks `shutdown_write` so [`Self::write_buffer_flush`] emits the FIN
+    /// once all prior writes have been acknowledged. Idempotent once already
+    /// in `FinWait1`/`FinWait2`.
+    pub(crate) fn begin_shutdown_write(&mut self, host_port: u16) -> Result<(), std::io::Error> {
+        let Some(state) = self.states.get_mut(&host_port) else {
+            return Err(std::io::Error::new(
+                ErrorKind::NotConnected,
+                "not connected",
+            ));
+        };
+
+        match state.status {
+            ConnectionStatus::Error(kind) => {
+                return Err(std::io::Error::new(kind, "socket error"));
+            }
+            ConnectionStatus::FinWait1 | ConnectionStatus::FinWait2 => return Ok(()),
+            ConnectionStatus::WaitingForSyn => {
+                return Err(std::io::Error::new(
+                    ErrorKind::NotConnected,
+                    "not connected",
+                ));
+            }
+            ConnectionStatus::Connected => {}
+        }
+
+        if state.closing {
+            return Ok(());
+        }
+
+        state.shutdown_write = true;
+        if state.write_buffer.is_empty() && state.unacked.is_empty() {
+            self.queue_half_close_fin(host_port)
+        } else {
+            Ok(())
+        }
+    }
+
+    /// Queue a FIN for a write-half shutdown without removing connection state:
+    /// advances `seq` by 1 (the FIN consumes a sequence number) and transitions
+    /// the connection to [`ConnectionStatus::FinWait1`].
+    fn queue_half_close_fin(&mut self, host_port: u16) -> Result<(), std::io::Error> {
+        let (ip, window) = {
+            let Some(state) = self.states.get(&host_port) else {
+                return Ok(());
+            };
+            if state.status != ConnectionStatus::Connected {
+                return Ok(());
+            }
+            let window = self.advertised_window(state);
+            let tcp = TcpPacket::create(
+                self.host_ip,
+                self.peer_ip,
+                state.host_port,
+                state.peer_port,
+                state.seq,
+                state.ack,
+                TcpFlags {
+                    fin: true,
+                    ack: true,
+                    ..Default::default()
+                },
+                window,
+                &[],
+                &[],
+            );
+            (self.ip_wrap(&tcp), window)
+        };
+        if let Some(state) = self.states.get_mut(&host_port) {
+            let now = Instant::now();
+            state.seq = state.seq.wrapping_add(1);
+            state.status = ConnectionStatus::FinWait1;
+            state.fin_sent_at = Some(now);
+            state.fin_first_sent_at = Some(now);
+            state.fin_retries = 0;
+            state.window_closed = window == 0;
+            state.pending_ack = false;
+        }
+        self.log_packet(&ip)?;
+        self.queue_packet(&ip);
+        Ok(())
+    }
+
     /// Begin an orderly shutdown of `host_port` and flush any queued FIN
     /// immediately.
     pub(crate) async fn close(&mut self, host_port: u16) -> Result<(), std::io::Error> {
@@ -1012,7 +1145,7 @@ impl Adapter {
                 };
                 Err(std::io::Error::new(kind, "socket error"))
             }
-            Some(s) if s.closing => Err(std::io::Error::new(
+            Some(s) if s.closing || s.shutdown_write => Err(std::io::Error::new(
                 ErrorKind::BrokenPipe,
                 "connection is closing",
             )),
@@ -1040,7 +1173,7 @@ impl Adapter {
                 };
                 Err(std::io::Error::new(kind, "socket error"))
             }
-            Some(s) if s.closing => Err(std::io::Error::new(
+            Some(s) if s.closing || s.shutdown_write => Err(std::io::Error::new(
                 ErrorKind::BrokenPipe,
                 "connection is closing",
             )),
@@ -1223,8 +1356,12 @@ impl Adapter {
             || self.states.values().any(|s| {
                 !s.unacked.is_empty()
                     || !s.write_buffer.is_empty()
-                    || matches!(s.status, ConnectionStatus::WaitingForSyn)
+                    || matches!(
+                        s.status,
+                        ConnectionStatus::WaitingForSyn | ConnectionStatus::FinWait1
+                    )
                     || s.closing
+                    || s.shutdown_write
                     || s.pending_ack
             })
     }
@@ -1343,6 +1480,25 @@ impl Adapter {
             self.queue_fin(hp)?;
         }
 
+        // Half-closed (`poll_shutdown`) streams whose pending writes and
+        // unacked segments have finished draining now transmit their FIN and
+        // enter `FinWait1` while keeping the read half open.
+        let half_closing: Vec<u16> = self
+            .states
+            .iter()
+            .filter(|(_, s)| {
+                s.shutdown_write
+                    && !s.closing
+                    && s.status == ConnectionStatus::Connected
+                    && s.write_buffer.is_empty()
+                    && s.unacked.is_empty()
+            })
+            .map(|(hp, _)| *hp)
+            .collect();
+        for hp in half_closing {
+            self.queue_half_close_fin(hp)?;
+        }
+
         // Reopen any stalled zero receive window once enough buffer space has
         // freed up. Running this after `queue_psh` lets outgoing data piggyback
         // the reopened window (clearing `window_closed`), and running it before
@@ -1350,11 +1506,11 @@ impl Adapter {
         self.queue_window_updates()?;
 
         // Any acknowledgement that no outgoing segment happened to carry
-        // (only for live `Connected` streams; errored/reset streams never ACK).
+        // (only for live recv-open streams; errored/reset streams never ACK).
         let owing: Vec<u16> = self
             .states
             .iter()
-            .filter(|(_, s)| s.pending_ack && s.status == ConnectionStatus::Connected)
+            .filter(|(_, s)| s.pending_ack && s.status.is_open_for_recv())
             .map(|(hp, _)| *hp)
             .collect();
         for hp in owing {
@@ -1493,6 +1649,7 @@ impl Adapter {
             enum Action {
                 Kill,
                 Retransmit { seq: u32, data: Arc<[u8]> },
+                RetransmitFin { seq: u32 },
                 None,
             }
 
@@ -1508,6 +1665,15 @@ impl Adapter {
                         Some(seg) if seg.is_timed_out(state.rto) => Action::Retransmit {
                             seq: seg.seq,
                             data: seg.data.clone(),
+                        },
+                        _ => Action::None,
+                    }
+                }
+                Some(state) if state.status == ConnectionStatus::FinWait1 => {
+                    match (state.fin_first_sent_at, state.fin_sent_at) {
+                        (Some(first), _) if first.elapsed() >= RETRANSMIT_BUDGET => Action::Kill,
+                        (_, Some(sent)) if sent.elapsed() >= state.rto => Action::RetransmitFin {
+                            seq: state.seq.wrapping_sub(1),
                         },
                         _ => Action::None,
                     }
@@ -1568,6 +1734,44 @@ impl Adapter {
                             seg.retries += 1;
                             seg.sent_at = Instant::now();
                         }
+                    }
+
+                    self.log_packet(&ip)?;
+                    self.queue_packet(&ip);
+                }
+                Action::RetransmitFin { seq } => {
+                    debug!("retransmitting FIN for hp={hp}");
+
+                    let (ip, window) = {
+                        let Some(state) = self.states.get(&hp) else {
+                            continue;
+                        };
+                        let window = self.advertised_window(state);
+                        let tcp = TcpPacket::create(
+                            self.host_ip,
+                            self.peer_ip,
+                            state.host_port,
+                            state.peer_port,
+                            seq,
+                            state.ack,
+                            TcpFlags {
+                                fin: true,
+                                ack: true,
+                                ..Default::default()
+                            },
+                            window,
+                            &[],
+                            &[],
+                        );
+                        (self.ip_wrap(&tcp), window)
+                    };
+
+                    if let Some(state) = self.states.get_mut(&hp) {
+                        state.back_off_rto();
+                        state.fin_retries += 1;
+                        state.fin_sent_at = Some(Instant::now());
+                        state.window_closed = window == 0;
+                        state.pending_ack = false;
                     }
 
                     self.log_packet(&ip)?;
@@ -1804,16 +2008,29 @@ impl Adapter {
                 old_peer_window
             };
 
-            let is_keepalive = state.status == ConnectionStatus::Connected
+            let is_keepalive = state.status.is_open_for_recv()
                 && res.payload.is_empty()
                 && !res.flags.fin
                 && !res.flags.syn
                 && res.sequence_number.wrapping_add(1) == state.ack;
 
             // ------------------------------------------------------------------
-            // ACK processing (Connected only): advance the unacked window.
+            // ACK processing: advance the unacked window (`Connected`) or
+            // complete `FinWait1 -> FinWait2` once the peer ACKs our FIN.
             // ------------------------------------------------------------------
-            if state.status == ConnectionStatus::Connected && res.flags.ack {
+            if state.status == ConnectionStatus::FinWait1
+                && res.flags.ack
+                && res.acknowledgment_number == state.seq
+            {
+                state.status = ConnectionStatus::FinWait2;
+                state.last_ack_seen = res.acknowledgment_number;
+                state.fin_sent_at = None;
+                state.fin_first_sent_at = None;
+                debug!(
+                    "peer ACKed our FIN on hp={} -> FinWait2",
+                    res.destination_port
+                );
+            } else if state.status == ConnectionStatus::Connected && res.flags.ack {
                 let ack_num = res.acknowledgment_number;
 
                 if state.unacked.is_empty()
@@ -1978,7 +2195,9 @@ impl Adapter {
                     // Anything else while waiting for SYN-ACK is ignored.
                 }
 
-                ConnectionStatus::Connected => {
+                ConnectionStatus::Connected
+                | ConnectionStatus::FinWait1
+                | ConnectionStatus::FinWait2 => {
                     let seg_end = res.sequence_number.wrapping_add(res.payload.len() as u32);
 
                     if is_keepalive {
@@ -2109,13 +2328,13 @@ impl Adapter {
             if self
                 .states
                 .get(&res.destination_port)
-                .is_some_and(|s| s.status == ConnectionStatus::Connected)
+                .is_some_and(|s| s.status.is_open_for_recv())
             {
                 self.queue_ack(res.destination_port)?;
             }
         } else if owe_ack
             && let Some(state) = self.states.get_mut(&res.destination_port)
-            && state.status == ConnectionStatus::Connected
+            && state.status.is_open_for_recv()
         {
             state.pending_ack = true;
         }
@@ -2212,7 +2431,7 @@ impl Adapter {
         let owing: Vec<u16> = self
             .states
             .iter()
-            .filter(|(_, s)| s.pending_ack && s.status == ConnectionStatus::Connected)
+            .filter(|(_, s)| s.pending_ack && s.status.is_open_for_recv())
             .map(|(hp, _)| *hp)
             .collect();
         for hp in owing {
@@ -5196,5 +5415,163 @@ mod tests {
             .expect("flush_outbox must not hang past write_timeout")
             .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::TimedOut);
+    }
+
+    #[tokio::test]
+    async fn half_close_fin_wait1_retransmits_lost_fin_transitions_to_fin_wait2_and_receives_data_and_peer_fin()
+     {
+        let (adapter_end, test_end) = tokio::io::duplex(1 << 18);
+        let (mut test_rx, mut test_tx) = tokio::io::split(test_end);
+        let mut adapter = Adapter::new(
+            Box::new(TestTransport(adapter_end)),
+            IpAddr::V6(HOST_IP),
+            IpAddr::V6(PEER_IP),
+        );
+
+        let hp = handshake(&mut adapter, &mut test_rx, &mut test_tx).await;
+        let req = b"GET /status HTTP/1.1\r\n\r\n";
+        adapter.queue_send(req, hp).unwrap();
+        adapter.write_buffer_flush().await.unwrap();
+        let data_seg = read_pkt(&mut test_rx).await;
+        assert_eq!(data_seg.payload, req);
+        let data_end = data_seg.sequence_number.wrapping_add(req.len() as u32);
+
+        // Request write-half shutdown while `req` is still unacked: must stay Connected
+        // until `req` is ACKed, and refuse further writes immediately.
+        adapter.begin_shutdown_write(hp).unwrap();
+        assert_eq!(adapter.states[&hp].status, ConnectionStatus::Connected);
+        let late_err = adapter
+            .queue_send(b"late", hp)
+            .expect_err("writes after begin_shutdown_write must fail");
+        assert_eq!(late_err.kind(), ErrorKind::BrokenPipe);
+
+        // Peer ACKs `req` -> adapter sends FIN at `data_end`, advances `seq` to `data_end + 1`,
+        // and enters `FinWait1` without dropping connection state.
+        test_tx
+            .write_all(&peer_ipv6_pkt(
+                hp,
+                PEER_DATA_ISN,
+                data_end,
+                TcpFlags {
+                    ack: true,
+                    ..Default::default()
+                },
+                &[],
+            ))
+            .await
+            .unwrap();
+        adapter.process_incoming().await.unwrap();
+        adapter.write_buffer_flush().await.unwrap();
+        let fin_pkt = tokio::time::timeout(Duration::from_millis(100), read_pkt(&mut test_rx))
+            .await
+            .expect("FIN must be emitted once unacked data drains");
+        assert!(fin_pkt.flags.fin && fin_pkt.flags.ack);
+        assert_eq!(fin_pkt.sequence_number, data_end);
+        assert_eq!(adapter.states[&hp].status, ConnectionStatus::FinWait1);
+        assert_eq!(adapter.states[&hp].seq, data_end.wrapping_add(1));
+
+        // Simulate lost FIN: expire RTO and verify FIN retransmits at `data_end` (not `data_end + 1`).
+        {
+            let st = adapter.states.get_mut(&hp).unwrap();
+            st.fin_sent_at = Some(Instant::now() - st.rto - Duration::from_millis(10));
+        }
+        adapter.write_buffer_flush().await.unwrap();
+        let fin_rtx = tokio::time::timeout(Duration::from_millis(100), read_pkt(&mut test_rx))
+            .await
+            .expect("lost FIN in FinWait1 must retransmit on RTO");
+        assert!(fin_rtx.flags.fin && fin_rtx.flags.ack);
+        assert_eq!(fin_rtx.sequence_number, data_end);
+        assert_eq!(adapter.states[&hp].fin_retries, 1);
+
+        // While still in `FinWait1`, peer sends response chunk 1 before ACKing our FIN.
+        let chunk1 = b"HTTP/1.1 200 OK\r\n";
+        test_tx
+            .write_all(&peer_ipv6_pkt(
+                hp,
+                PEER_DATA_ISN,
+                data_end,
+                TcpFlags {
+                    psh: true,
+                    ack: true,
+                    ..Default::default()
+                },
+                chunk1,
+            ))
+            .await
+            .unwrap();
+        adapter.process_incoming().await.unwrap();
+        adapter.write_buffer_flush().await.unwrap();
+        let ack1 = tokio::time::timeout(Duration::from_millis(100), read_pkt(&mut test_rx))
+            .await
+            .expect("data received in FinWait1 must be ACKed");
+        assert!(ack1.flags.ack && !ack1.flags.fin);
+        assert_eq!(
+            ack1.acknowledgment_number,
+            PEER_DATA_ISN.wrapping_add(chunk1.len() as u32)
+        );
+        assert_eq!(adapter.states[&hp].status, ConnectionStatus::FinWait1);
+
+        // Peer ACKs our FIN (`data_end + 1`) -> `FinWait1` transitions to `FinWait2`.
+        let chunk1_end = PEER_DATA_ISN.wrapping_add(chunk1.len() as u32);
+        test_tx
+            .write_all(&peer_ipv6_pkt(
+                hp,
+                chunk1_end,
+                data_end.wrapping_add(1),
+                TcpFlags {
+                    ack: true,
+                    ..Default::default()
+                },
+                &[],
+            ))
+            .await
+            .unwrap();
+        adapter.process_incoming().await.unwrap();
+        assert_eq!(adapter.states[&hp].status, ConnectionStatus::FinWait2);
+        assert!(adapter.states[&hp].fin_sent_at.is_none());
+
+        // In `FinWait2`, peer sends response chunk 2 + peer FIN.
+        let chunk2 = b"\r\nbody";
+        test_tx
+            .write_all(&peer_ipv6_pkt(
+                hp,
+                chunk1_end,
+                data_end.wrapping_add(1),
+                TcpFlags {
+                    psh: true,
+                    fin: true,
+                    ack: true,
+                    ..Default::default()
+                },
+                chunk2,
+            ))
+            .await
+            .unwrap();
+        adapter.process_incoming().await.unwrap();
+        adapter.write_buffer_flush().await.unwrap();
+        let ack_peer_fin = tokio::time::timeout(Duration::from_millis(100), read_pkt(&mut test_rx))
+            .await
+            .expect("peer FIN in FinWait2 must be ACKed");
+        assert!(ack_peer_fin.flags.ack && !ack_peer_fin.flags.fin);
+        assert_eq!(
+            ack_peer_fin.acknowledgment_number,
+            chunk1_end.wrapping_add(chunk2.len() as u32 + 1)
+        );
+
+        // All bytes received across FinWait1 + FinWait2 are delivered, followed by clean EOF.
+        let got = adapter.uncache(1024, hp).unwrap();
+        assert_eq!(got, b"HTTP/1.1 200 OK\r\n\r\nbody");
+        assert!(adapter.read_exhausted(hp));
+
+        // Final `begin_close` drops state cleanly without emitting a duplicate FIN.
+        adapter.begin_close(hp).unwrap();
+        adapter.flush_outbox().await.unwrap();
+        assert!(!adapter.states.contains_key(&hp));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(30), read_pkt(&mut test_rx))
+                .await
+                .is_err(),
+            "closing a FinWait2 stream must not emit a duplicate FIN"
+        );
     }
 }
