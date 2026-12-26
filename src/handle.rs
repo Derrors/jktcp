@@ -81,6 +81,74 @@ struct PendingSend {
     res: oneshot::Sender<Result<(), std::io::Error>>,
 }
 
+/// Error payload embedded inside an [`std::io::Error`] whenever an operation
+/// fails because the underlying [`AdapterHandle`] background driver or
+/// transport has stopped (as opposed to a per-stream TCP `RST`, per-stream
+/// retransmission timeout, local stream close, or invalid caller input).
+///
+/// Downstream callers can inspect any [`std::io::Error`] returned by
+/// [`AdapterHandle`], [`StreamHandle`], or [`UdpSocketHandle`] via
+/// [`is_adapter_closed`] or
+/// `err.get_ref().and_then(|e| e.downcast_ref::<AdapterClosedError>())`
+/// without relying on error message string matching.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AdapterClosedError {
+    detail: String,
+}
+
+impl AdapterClosedError {
+    /// Construct an [`AdapterClosedError`] carrying a human-readable close
+    /// reason.
+    pub fn new(detail: impl Into<String>) -> Self {
+        Self {
+            detail: detail.into(),
+        }
+    }
+
+    pub(crate) fn into_io(self, kind: std::io::ErrorKind) -> std::io::Error {
+        std::io::Error::new(kind, self)
+    }
+
+    /// Human-readable reason the adapter/transport closed.
+    pub fn detail(&self) -> &str {
+        &self.detail
+    }
+}
+
+impl std::fmt::Display for AdapterClosedError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.detail.is_empty() {
+            f.write_str("adapter closed")
+        } else if self.detail.starts_with("adapter closed") {
+            f.write_str(&self.detail)
+        } else {
+            write!(f, "adapter closed: {}", self.detail)
+        }
+    }
+}
+
+impl std::error::Error for AdapterClosedError {}
+
+/// Returns `true` if `err` was produced because the [`AdapterHandle`] driver
+/// or its underlying transport closed, rather than a per-stream error (such as
+/// a TCP `RST`, connect/retransmit timeout, local stream close, or invalid
+/// input).
+///
+/// Inspects `err.get_ref()` and walks its [`std::error::Error::source`] chain
+/// for [`AdapterClosedError`].
+pub fn is_adapter_closed(err: &std::io::Error) -> bool {
+    let mut cur: Option<&(dyn std::error::Error + 'static)> = err
+        .get_ref()
+        .map(|e| e as &(dyn std::error::Error + 'static));
+    while let Some(e) = cur {
+        if e.downcast_ref::<AdapterClosedError>().is_some() {
+            return true;
+        }
+        cur = e.source();
+    }
+    false
+}
+
 /// What a stream's reader receives.
 ///
 /// End-of-stream and failure are explicit values rather than something
@@ -93,8 +161,13 @@ enum StreamEvent {
     Data(Vec<u8>),
     /// The peer half-closed and everything it sent has been handed over.
     Eof,
-    /// The connection failed.
+    /// This individual stream failed (peer RST, retransmission timeout, etc.).
     Failed(std::io::ErrorKind),
+    /// The underlying adapter driver or transport closed.
+    AdapterClosed {
+        kind: std::io::ErrorKind,
+        detail: String,
+    },
 }
 
 type StreamRecv = mpsc::Receiver<StreamEvent>;
@@ -107,6 +180,15 @@ type StreamSend = mpsc::Sender<StreamEvent>;
 /// cleanly in FIFO order.
 type ConnectReply = oneshot::Sender<Result<StreamHandle, std::io::Error>>;
 
+/// Why a [`UdpQueue`] stopped accepting datagrams.
+#[derive(Debug, Clone)]
+enum UdpCloseReason {
+    /// Local port was unbound or replaced by a newer bind on the same port.
+    Unbound,
+    /// The underlying adapter driver or transport closed.
+    AdapterClosed(String),
+}
+
 /// Bounded per-port UDP receive ring shared between the driver task and its
 /// [`UdpSocketHandle`]. Drops the oldest datagram when full so a slow or paused
 /// UDP consumer (e.g. RTP video) keeps the freshest packets without unbounded
@@ -114,7 +196,7 @@ type ConnectReply = oneshot::Sender<Result<StreamHandle, std::io::Error>>;
 #[derive(Debug)]
 struct UdpQueueInner {
     buf: VecDeque<UdpDatagram>,
-    closed: bool,
+    close_reason: Option<UdpCloseReason>,
 }
 
 #[derive(Debug)]
@@ -129,7 +211,7 @@ impl UdpQueue {
         Arc::new(Self {
             inner: Mutex::new(UdpQueueInner {
                 buf: VecDeque::with_capacity(cap.min(64)),
-                closed: false,
+                close_reason: None,
             }),
             notify: Notify::new(),
             cap: cap.max(1),
@@ -139,7 +221,7 @@ impl UdpQueue {
     fn push(&self, dg: UdpDatagram) {
         {
             let mut g = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-            if g.closed {
+            if g.close_reason.is_some() {
                 return;
             }
             let mut dropped = 0usize;
@@ -161,7 +243,16 @@ impl UdpQueue {
     fn close(&self) {
         {
             let mut g = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-            g.closed = true;
+            g.close_reason.get_or_insert(UdpCloseReason::Unbound);
+        }
+        self.notify.notify_waiters();
+    }
+
+    fn close_adapter(&self, detail: impl Into<String>) {
+        {
+            let mut g = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+            g.close_reason
+                .get_or_insert_with(|| UdpCloseReason::AdapterClosed(detail.into()));
         }
         self.notify.notify_waiters();
     }
@@ -178,11 +269,16 @@ impl UdpQueue {
                 if let Some(dg) = g.buf.pop_front() {
                     return Ok(dg);
                 }
-                if g.closed {
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::BrokenPipe,
-                        "adapter closed",
-                    ));
+                if let Some(reason) = &g.close_reason {
+                    return Err(match reason {
+                        UdpCloseReason::Unbound => {
+                            std::io::Error::new(std::io::ErrorKind::BrokenPipe, "udp socket closed")
+                        }
+                        UdpCloseReason::AdapterClosed(detail) => {
+                            AdapterClosedError::new(detail.clone())
+                                .into_io(std::io::ErrorKind::BrokenPipe)
+                        }
+                    });
                 }
             }
             notified.await;
@@ -383,23 +479,34 @@ fn fail_all(
     pending_sends: &mut HashMap<u16, VecDeque<PendingSend>>,
     udp_handles: &mut HashMap<u16, Arc<UdpQueue>>,
 ) {
+    let detail = err
+        .get_ref()
+        .and_then(|e| e.downcast_ref::<AdapterClosedError>())
+        .map(|e| e.detail().to_owned())
+        .unwrap_or_else(|| err.to_string());
     for (_, tx) in handles.drain() {
         // Best effort: if the channel is full, dropping `tx` still surfaces
-        // `BrokenPipe` because `StreamHandle::eof` is false (fail-closed).
-        let _ = tx.try_send(StreamEvent::Failed(err.kind()));
+        // `AdapterClosedError` (`BrokenPipe`) because `rx.close()` already ran
+        // and `StreamHandle::eof` is false (fail-closed).
+        let _ = tx.try_send(StreamEvent::AdapterClosed {
+            kind: err.kind(),
+            detail: detail.clone(),
+        });
     }
     for (_, res) in awaiting_connect.drain() {
-        let _ = res.send(Err(std::io::Error::new(err.kind(), err.to_string())));
+        let _ = res.send(Err(
+            AdapterClosedError::new(detail.clone()).into_io(err.kind())
+        ));
     }
     for (_, mut q) in pending_sends.drain() {
         for ps in q.drain(..) {
-            let _ = ps
-                .res
-                .send(Err(std::io::Error::new(err.kind(), err.to_string())));
+            let _ = ps.res.send(Err(
+                AdapterClosedError::new(detail.clone()).into_io(err.kind())
+            ));
         }
     }
     for (_, q) in udp_handles.drain() {
-        q.close();
+        q.close_adapter(detail.clone());
     }
 }
 
@@ -631,21 +738,22 @@ impl AdapterHandle {
                                             destination_port,
                                             data,
                                             res,
-                                        } => {
-                                            match adapter
-                                                .send_udp(source_port, destination_port, &data)
-                                                .await
-                                            {
+                                        } => match adapter.build_udp_packet(
+                                            source_port,
+                                            destination_port,
+                                            &data,
+                                        ) {
+                                            Ok(ip) => match adapter.send_raw_packet(&ip).await {
                                                 Ok(()) => {
                                                     res.send(Ok(())).ok();
                                                     true
                                                 }
                                                 Err(e) => {
                                                     rx.close();
-                                                    let _ = res.send(Err(std::io::Error::new(
-                                                        e.kind(),
-                                                        e.to_string(),
-                                                    )));
+                                                    let _ = res.send(Err(
+                                                        AdapterClosedError::new(e.to_string())
+                                                            .into_io(e.kind()),
+                                                    ));
                                                     fail_all(
                                                         &e,
                                                         &mut handles,
@@ -655,8 +763,15 @@ impl AdapterHandle {
                                                     );
                                                     break 'driver;
                                                 }
+                                            },
+                                            Err(e) => {
+                                                // Caller-input error (e.g. oversized datagram or
+                                                // mismatched IP families): return only to this
+                                                // caller without tearing down the transport.
+                                                res.send(Err(e)).ok();
+                                                false
                                             }
-                                        }
+                                        },
                                         #[cfg(feature = "pcap")]
                                         HandleMessage::Pcap { path, res } => {
                                             res.send(adapter.pcap(path).await).ok();
@@ -664,10 +779,8 @@ impl AdapterHandle {
                                         }
                                         HandleMessage::Die { done } => {
                                             rx.close();
-                                            let err = std::io::Error::new(
-                                                std::io::ErrorKind::BrokenPipe,
-                                                "adapter closed",
-                                            );
+                                            let err = AdapterClosedError::new("adapter closed")
+                                                .into_io(std::io::ErrorKind::BrokenPipe);
                                             fail_all(
                                                 &err,
                                                 &mut handles,
@@ -687,10 +800,8 @@ impl AdapterHandle {
                                 }
                             }
                             None => {
-                                let err = std::io::Error::new(
-                                    std::io::ErrorKind::BrokenPipe,
-                                    "adapter closed",
-                                );
+                                let err = AdapterClosedError::new("adapter closed")
+                                    .into_io(std::io::ErrorKind::BrokenPipe);
                                 fail_all(
                                     &err,
                                     &mut handles,
@@ -770,10 +881,8 @@ impl AdapterHandle {
             .send(HandleMessage::BindUdp { port, res: res_tx })
             .is_err()
         {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::NetworkUnreachable,
-                "adapter closed",
-            ));
+            return Err(AdapterClosedError::new("adapter closed")
+                .into_io(std::io::ErrorKind::NetworkUnreachable));
         }
         match res_rx.await {
             Ok(Ok((local_port, recv_queue))) => Ok(UdpSocketHandle {
@@ -782,10 +891,10 @@ impl AdapterHandle {
                 send_channel: self.sender.clone(),
             }),
             Ok(Err(e)) => Err(e),
-            Err(_) => Err(std::io::Error::new(
-                std::io::ErrorKind::BrokenPipe,
-                "adapter closed",
-            )),
+            Err(_) => {
+                Err(AdapterClosedError::new("adapter closed")
+                    .into_io(std::io::ErrorKind::BrokenPipe))
+            }
         }
     }
 
@@ -799,10 +908,8 @@ impl AdapterHandle {
             })
             .is_err()
         {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::NetworkUnreachable,
-                "adapter closed",
-            ));
+            return Err(AdapterClosedError::new("adapter closed")
+                .into_io(std::io::ErrorKind::NetworkUnreachable));
         }
 
         // No timeout here on purpose. The adapter owns the connect deadline
@@ -813,10 +920,10 @@ impl AdapterHandle {
         // `StreamHandle` owned and nothing ever closed.
         match res_rx.await {
             Ok(r) => r,
-            Err(_) => Err(std::io::Error::new(
-                std::io::ErrorKind::BrokenPipe,
-                "adapter closed",
-            )),
+            Err(_) => {
+                Err(AdapterClosedError::new("adapter closed")
+                    .into_io(std::io::ErrorKind::BrokenPipe))
+            }
         }
     }
 
@@ -830,18 +937,16 @@ impl AdapterHandle {
             .send(HandleMessage::Pcap { path, res: res_tx })
             .is_err()
         {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::NetworkUnreachable,
-                "adapter closed",
-            ));
+            return Err(AdapterClosedError::new("adapter closed")
+                .into_io(std::io::ErrorKind::NetworkUnreachable));
         }
 
         match res_rx.await {
             Ok(r) => r,
-            Err(_) => Err(std::io::Error::new(
-                std::io::ErrorKind::BrokenPipe,
-                "adapter closed",
-            )),
+            Err(_) => {
+                Err(AdapterClosedError::new("adapter closed")
+                    .into_io(std::io::ErrorKind::BrokenPipe))
+            }
         }
     }
 
@@ -852,17 +957,15 @@ impl AdapterHandle {
             .send(HandleMessage::Die { done: done_tx })
             .is_err()
         {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::NetworkUnreachable,
-                "adapter closed",
-            ));
+            return Err(AdapterClosedError::new("adapter closed")
+                .into_io(std::io::ErrorKind::NetworkUnreachable));
         }
         match done_rx.await {
             Ok(r) => r,
-            Err(_) => Err(std::io::Error::new(
-                std::io::ErrorKind::BrokenPipe,
-                "adapter closed",
-            )),
+            Err(_) => {
+                Err(AdapterClosedError::new("adapter closed")
+                    .into_io(std::io::ErrorKind::BrokenPipe))
+            }
         }
     }
 }
@@ -935,10 +1038,8 @@ impl StreamHandle {
                 Poll::Ready(Err(_canceled)) => {
                     let (len, _) = self.pending_writes.pop_front().unwrap();
                     self.pending_write_bytes = self.pending_write_bytes.saturating_sub(len);
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::BrokenPipe,
-                        "channel closed",
-                    ));
+                    return Err(AdapterClosedError::new("adapter closed")
+                        .into_io(std::io::ErrorKind::BrokenPipe));
                 }
                 Poll::Pending => break,
             }
@@ -977,13 +1078,25 @@ impl AsyncRead for StreamHandle {
             Poll::Pending => Poll::Pending,
 
             // Fail-closed: only a stream that already observed `StreamEvent::Eof`
-            // may return clean EOF when the channel closes. Any unexpected drop
-            // (driver exit, panic, or transport error on a full channel) reports
-            // `BrokenPipe`.
-            Poll::Ready(None) => Poll::Ready(Err(std::io::Error::new(
-                std::io::ErrorKind::BrokenPipe,
-                "connection closed unexpectedly",
-            ))),
+            // may return clean EOF when the channel closes. Distinguish local
+            // stream close (`self.closed`), driver/transport exit
+            // (`send_channel.is_closed()`), and unexpected per-stream drop.
+            Poll::Ready(None) => {
+                if self.closed {
+                    Poll::Ready(Err(std::io::Error::new(
+                        std::io::ErrorKind::BrokenPipe,
+                        "stream closed",
+                    )))
+                } else if self.send_channel.is_closed() {
+                    Poll::Ready(Err(AdapterClosedError::new("adapter closed")
+                        .into_io(std::io::ErrorKind::BrokenPipe)))
+                } else {
+                    Poll::Ready(Err(std::io::Error::new(
+                        std::io::ErrorKind::BrokenPipe,
+                        "connection closed unexpectedly",
+                    )))
+                }
+            }
 
             // Got a chunk: copy what fits; cache the tail; wake the driver so
             // any stalled `deliver()` / zero-window reopen runs immediately.
@@ -1005,6 +1118,10 @@ impl AsyncRead for StreamHandle {
 
             Poll::Ready(Some(StreamEvent::Failed(kind))) => {
                 Poll::Ready(Err(std::io::Error::from(kind)))
+            }
+
+            Poll::Ready(Some(StreamEvent::AdapterClosed { kind, detail })) => {
+                Poll::Ready(Err(AdapterClosedError::new(detail).into_io(kind)))
             }
         };
         std::mem::drop(lock);
@@ -1072,7 +1189,9 @@ impl AsyncWrite for StreamHandle {
                 data: buf[..n].to_vec(),
                 res: tx,
             })
-            .map_err(|_| std::io::Error::new(std::io::ErrorKind::BrokenPipe, "channel closed"))?;
+            .map_err(|_| {
+                AdapterClosedError::new("adapter closed").into_io(std::io::ErrorKind::BrokenPipe)
+            })?;
         self.pending_writes.push_back((n, rx));
         self.pending_write_bytes += n;
         Poll::Ready(Ok(n))
@@ -1122,10 +1241,8 @@ impl AsyncWrite for StreamHandle {
                 })
                 .is_err()
             {
-                return Poll::Ready(Err(std::io::Error::new(
-                    std::io::ErrorKind::BrokenPipe,
-                    "channel closed",
-                )));
+                return Poll::Ready(Err(AdapterClosedError::new("adapter closed")
+                    .into_io(std::io::ErrorKind::BrokenPipe)));
             }
             self.shutdown_rx = Some(rx);
         }
@@ -1140,10 +1257,8 @@ impl AsyncWrite for StreamHandle {
             }
             Poll::Ready(Err(_canceled)) => {
                 self.shutdown_rx = None;
-                Poll::Ready(Err(std::io::Error::new(
-                    std::io::ErrorKind::BrokenPipe,
-                    "channel closed",
-                )))
+                Poll::Ready(Err(AdapterClosedError::new("adapter closed")
+                    .into_io(std::io::ErrorKind::BrokenPipe)))
             }
             Poll::Pending => Poll::Pending,
         }
@@ -1191,13 +1306,15 @@ impl UdpSocketHandle {
                 data,
                 res: res_tx,
             })
-            .map_err(|_| std::io::Error::new(std::io::ErrorKind::BrokenPipe, "adapter closed"))?;
+            .map_err(|_| {
+                AdapterClosedError::new("adapter closed").into_io(std::io::ErrorKind::BrokenPipe)
+            })?;
         match res_rx.await {
             Ok(r) => r,
-            Err(_) => Err(std::io::Error::new(
-                std::io::ErrorKind::BrokenPipe,
-                "adapter closed",
-            )),
+            Err(_) => {
+                Err(AdapterClosedError::new("adapter closed")
+                    .into_io(std::io::ErrorKind::BrokenPipe))
+            }
         }
     }
 }
@@ -2457,6 +2574,7 @@ mod tests {
             .await
             .expect_err("UDP send on broken transport must fail");
         assert_eq!(send_err.kind(), std::io::ErrorKind::BrokenPipe);
+        assert!(is_adapter_closed(&send_err));
 
         // Immediately fail all sibling handles and stop the driver without retrying writes.
         assert!(
@@ -2474,6 +2592,7 @@ mod tests {
             .expect("live TCP stream must fail immediately on SendUdp transport error")
             .unwrap_err();
         assert_eq!(tcp_err.kind(), std::io::ErrorKind::BrokenPipe);
+        assert!(is_adapter_closed(&tcp_err));
 
         let udp_err = tokio::time::timeout(Duration::from_secs(2), udp_recv_task)
             .await
@@ -2481,6 +2600,7 @@ mod tests {
             .unwrap()
             .unwrap_err();
         assert_eq!(udp_err.kind(), std::io::ErrorKind::BrokenPipe);
+        assert!(is_adapter_closed(&udp_err));
     }
 
     #[tokio::test]
@@ -2787,5 +2907,734 @@ mod tests {
             .unwrap();
         assert_eq!(got, total_payload);
         peer_task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn adapter_closed_error_distinguishes_driver_exit_from_stream_and_input_errors() {
+        // Wrapper error verifying `is_adapter_closed` walks `.source()` chains.
+        #[derive(Debug)]
+        struct Wrapped(AdapterClosedError);
+        impl std::fmt::Display for Wrapped {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                write!(f, "outer: {}", self.0)
+            }
+        }
+        impl std::error::Error for Wrapped {
+            fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+                Some(&self.0)
+            }
+        }
+        let wrapped_io =
+            std::io::Error::other(Wrapped(AdapterClosedError::new("transport dropped")));
+        assert!(is_adapter_closed(&wrapped_io));
+        assert!(!is_adapter_closed(&std::io::Error::new(
+            std::io::ErrorKind::BrokenPipe,
+            "adapter closed",
+        )));
+
+        // 1) Explicit `AdapterHandle::close()`: active stream read/write/shutdown, UDP recv/send_to,
+        //    and subsequent handle calls all carry `AdapterClosedError` with preserved `ErrorKind`.
+        {
+            let (adapter_end, test_end) = tokio::io::duplex(1 << 16);
+            spawn_fake_device(test_end, vec![PEER_PORT]);
+            let adapter = Adapter::try_new(
+                Box::new(TestTransport(adapter_end)),
+                IpAddr::V6(HOST_IP),
+                IpAddr::V6(PEER_IP),
+            )
+            .unwrap();
+            let mut handle = adapter.to_async_handle();
+            let mut s_read = handle.connect(PEER_PORT).await.unwrap();
+            let mut s_write = handle.connect(PEER_PORT).await.unwrap();
+            let mut s_shut = handle.connect(PEER_PORT).await.unwrap();
+            let udp = handle.bind_udp(0).await.unwrap();
+
+            handle.close().await.unwrap();
+
+            let mut buf = [0u8; 16];
+            let err = s_read.read(&mut buf).await.unwrap_err();
+            assert_eq!(err.kind(), std::io::ErrorKind::BrokenPipe);
+            assert!(is_adapter_closed(&err));
+            assert!(
+                err.get_ref()
+                    .and_then(|e| e.downcast_ref::<AdapterClosedError>())
+                    .is_some()
+            );
+
+            let err = s_write.write_all(b"hi").await.unwrap_err();
+            assert_eq!(err.kind(), std::io::ErrorKind::BrokenPipe);
+            assert!(is_adapter_closed(&err));
+
+            let err = s_shut.shutdown().await.unwrap_err();
+            assert_eq!(err.kind(), std::io::ErrorKind::BrokenPipe);
+            assert!(is_adapter_closed(&err));
+
+            let err = udp.recv().await.unwrap_err();
+            assert_eq!(err.kind(), std::io::ErrorKind::BrokenPipe);
+            assert!(is_adapter_closed(&err));
+
+            let err = udp.send_to(9000, b"pkt".to_vec()).await.unwrap_err();
+            assert_eq!(err.kind(), std::io::ErrorKind::BrokenPipe);
+            assert!(is_adapter_closed(&err));
+
+            let err = handle.connect(PEER_PORT).await.unwrap_err();
+            assert_eq!(err.kind(), std::io::ErrorKind::NetworkUnreachable);
+            assert!(is_adapter_closed(&err));
+
+            let err = handle.bind_udp(0).await.unwrap_err();
+            assert_eq!(err.kind(), std::io::ErrorKind::NetworkUnreachable);
+            assert!(is_adapter_closed(&err));
+
+            let err = handle.close().await.unwrap_err();
+            assert_eq!(err.kind(), std::io::ErrorKind::NetworkUnreachable);
+            assert!(is_adapter_closed(&err));
+        }
+
+        // 2) Transport EOF (`UnexpectedEof`) yields `AdapterClosedError` on idle stream, pending
+        //    connect, UDP recv, AND on a stream whose bounded recv channel was full when EOF hit.
+        {
+            let (adapter_end, test_end) = tokio::io::duplex(1 << 18);
+            let (mut dev_rx, mut dev_tx) = tokio::io::split(test_end);
+
+            let (filled_tx, filled_rx) = oneshot::channel::<()>();
+            let (tx_drop_transport, rx_drop_transport) = oneshot::channel::<()>();
+            let peer = tokio::spawn(async move {
+                // Accept two streams: stream 1 stays idle, stream 2 gets flooded to fill its recv channel.
+                let mut hps = Vec::new();
+                for _ in 0..2 {
+                    let syn = read_pkt(&mut dev_rx).await;
+                    assert!(syn.flags.syn);
+                    let hp = syn.source_port;
+                    let ack = syn.sequence_number.wrapping_add(1);
+                    dev_tx
+                        .write_all(&peer_ipv6_pkt(
+                            hp,
+                            PEER_ISN,
+                            ack,
+                            TcpFlags {
+                                syn: true,
+                                ack: true,
+                                ..Default::default()
+                            },
+                            &[],
+                        ))
+                        .await
+                        .unwrap();
+                    let _ = read_pkt(&mut dev_rx).await;
+                    hps.push((hp, ack));
+                }
+                let (hp_full, ack_full) = hps[1];
+                // Push 5 separate segments so STREAM_CHANNEL_DEPTH (4) fills and extra stays in read_buffer.
+                let mut seq = PEER_DATA_ISN;
+                for i in 0u8..5 {
+                    let chunk = vec![i; 1024];
+                    dev_tx
+                        .write_all(&peer_ipv6_pkt(
+                            hp_full,
+                            seq,
+                            ack_full,
+                            TcpFlags {
+                                psh: true,
+                                ack: true,
+                                ..Default::default()
+                            },
+                            &chunk,
+                        ))
+                        .await
+                        .unwrap();
+                    seq = seq.wrapping_add(chunk.len() as u32);
+                    // Wait for ACK so each segment is delivered as a separate chunk into the channel.
+                    let _ = read_pkt(&mut dev_rx).await;
+                }
+                let _ = filled_tx.send(());
+                let _ = rx_drop_transport.await;
+                drop(dev_tx);
+                drop(dev_rx);
+            });
+
+            let adapter = Adapter::try_new(
+                Box::new(TestTransport(adapter_end)),
+                IpAddr::V6(HOST_IP),
+                IpAddr::V6(PEER_IP),
+            )
+            .unwrap();
+            let mut handle = adapter.to_async_handle();
+            let mut s_idle = handle.connect(PEER_PORT).await.unwrap();
+            let mut s_full = handle.connect(PEER_PORT).await.unwrap();
+            let udp = handle.bind_udp(0).await.unwrap();
+
+            // Wait deterministically until s_full's recv channel is full, then kill the transport.
+            let _ = filled_rx.await;
+            let _ = tx_drop_transport.send(());
+            peer.await.unwrap();
+
+            let mut buf = [0u8; 64];
+            let err = s_idle.read(&mut buf).await.unwrap_err();
+            assert_eq!(err.kind(), std::io::ErrorKind::UnexpectedEof);
+            assert!(is_adapter_closed(&err));
+
+            let err = udp.recv().await.unwrap_err();
+            assert_eq!(err.kind(), std::io::ErrorKind::BrokenPipe);
+            assert!(is_adapter_closed(&err));
+
+            // Drain already-buffered chunks from s_full, then verify the terminal error is AdapterClosedError.
+            let mut big = [0u8; 4096];
+            let err = loop {
+                match s_full.read(&mut big).await {
+                    Ok(0) => panic!("full-channel transport EOF must not read as clean EOF"),
+                    Ok(_) => continue,
+                    Err(e) => break e,
+                }
+            };
+            assert!(
+                is_adapter_closed(&err),
+                "full-channel transport EOF must still report AdapterClosedError, got {err:?}"
+            );
+        }
+
+        // 2b) Transport write timeout (`TimedOut`) produces `is_adapter_closed(&err) == true`
+        //     (contrasting with per-stream connect/retransmit `TimedOut` below).
+        {
+            #[derive(Debug)]
+            struct StalledWriteTransport;
+            impl AsyncRead for StalledWriteTransport {
+                fn poll_read(
+                    self: Pin<&mut Self>,
+                    _cx: &mut std::task::Context<'_>,
+                    _buf: &mut tokio::io::ReadBuf<'_>,
+                ) -> Poll<std::io::Result<()>> {
+                    Poll::Pending
+                }
+            }
+            impl AsyncWrite for StalledWriteTransport {
+                fn poll_write(
+                    self: Pin<&mut Self>,
+                    _cx: &mut std::task::Context<'_>,
+                    _buf: &[u8],
+                ) -> Poll<Result<usize, std::io::Error>> {
+                    Poll::Pending
+                }
+                fn poll_flush(
+                    self: Pin<&mut Self>,
+                    _cx: &mut std::task::Context<'_>,
+                ) -> Poll<Result<(), std::io::Error>> {
+                    Poll::Pending
+                }
+                fn poll_shutdown(
+                    self: Pin<&mut Self>,
+                    _cx: &mut std::task::Context<'_>,
+                ) -> Poll<Result<(), std::io::Error>> {
+                    Poll::Ready(Ok(()))
+                }
+            }
+            let mut adapter = Adapter::try_new(
+                Box::new(StalledWriteTransport),
+                IpAddr::V6(HOST_IP),
+                IpAddr::V6(PEER_IP),
+            )
+            .unwrap();
+            adapter.set_write_timeout(Duration::from_millis(50));
+            let mut handle = adapter.to_async_handle();
+            let err = handle.connect(PEER_PORT).await.unwrap_err();
+            assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
+            assert!(
+                is_adapter_closed(&err),
+                "transport write timeout must carry AdapterClosedError"
+            );
+        }
+
+        // 3) Negative cases (per-stream RST, per-stream timeout, local close/shutdown, displaced UDP
+        //    bind, oversized UDP send_to) must NOT report `is_adapter_closed` and must keep healthy
+        //    sibling streams alive.
+        {
+            let (adapter_end, test_end) = tokio::io::duplex(1 << 18);
+            let (mut dev_rx, mut dev_tx) = tokio::io::split(test_end);
+
+            let (rst_port_tx, rst_port_rx) = oneshot::channel::<()>();
+            let peer = tokio::spawn(async move {
+                // Accept 3 connections on PEER_PORT:
+                // - conn 0: will receive a peer RST
+                // - conn 1: healthy sibling that echoes bytes
+                // - conn 2: locally closed/shutdown by client
+                let mut conns: Map<u16, (u32, u32)> = Map::new();
+                let mut accepted = Vec::new();
+                let mut rst_rx = Some(rst_port_rx);
+                let mut rst_sent = false;
+                loop {
+                    tokio::select! {
+                        biased;
+                        Ok(()) = async {
+                            match rst_rx.as_mut() {
+                                Some(rx) => rx.await,
+                                None => std::future::pending().await,
+                            }
+                        }, if !rst_sent => {
+                            rst_sent = true;
+                            rst_rx = None;
+                            if let Some(&hp_rst) = accepted.first() {
+                                let (pseq, pack) = conns[&hp_rst];
+                                let _ = dev_tx
+                                    .write_all(&peer_ipv6_pkt(
+                                        hp_rst,
+                                        pseq,
+                                        pack,
+                                        TcpFlags { rst: true, ..Default::default() },
+                                        &[],
+                                    ))
+                                    .await;
+                            }
+                        }
+                        pkt_res = async {
+                            let mut hdr = [0u8; 40];
+                            dev_rx.read_exact(&mut hdr).await?;
+                            let plen = u16::from_be_bytes([hdr[4], hdr[5]]) as usize;
+                            let next_hdr = hdr[6];
+                            let mut body = vec![0u8; plen];
+                            dev_rx.read_exact(&mut body).await?;
+                            Ok::<(u8, Vec<u8>), std::io::Error>((next_hdr, body))
+                        } => {
+                            let Ok((next_hdr, body)) = pkt_res else { break };
+                            if next_hdr == crate::packets::ProtocolNumber::Udp as u8 {
+                                // Echo valid UDP back to source port.
+                                if let Ok(u) = crate::packets::UdpPacket::parse(&body) {
+                                    let reply = crate::packets::UdpPacket::create(
+                                        IpAddr::V6(PEER_IP),
+                                        IpAddr::V6(HOST_IP),
+                                        u.destination_port,
+                                        u.source_port,
+                                        &u.payload,
+                                    );
+                                    let ip = crate::packets::Ipv6Packet::create(
+                                        PEER_IP,
+                                        HOST_IP,
+                                        crate::packets::ProtocolNumber::Udp,
+                                        64,
+                                        &reply,
+                                    );
+                                    let _ = dev_tx.write_all(&ip).await;
+                                }
+                                continue;
+                            }
+                            if next_hdr != crate::packets::ProtocolNumber::Tcp as u8 {
+                                continue;
+                            }
+                            let tcp = TcpPacket::parse(&body).unwrap();
+                            if tcp.flags.syn && tcp.destination_port == PEER_PORT {
+                                let hp = tcp.source_port;
+                                let ack = tcp.sequence_number.wrapping_add(1);
+                                conns.insert(hp, (PEER_DATA_ISN, ack));
+                                accepted.push(hp);
+                                let _ = dev_tx
+                                    .write_all(&peer_ipv6_pkt(
+                                        hp,
+                                        PEER_ISN,
+                                        ack,
+                                        TcpFlags { syn: true, ack: true, ..Default::default() },
+                                        &[],
+                                    ))
+                                    .await;
+                            } else if !tcp.payload.is_empty()
+                                && let Some((pseq, pack)) = conns.get_mut(&tcp.source_port)
+                            {
+                                *pack = tcp.sequence_number.wrapping_add(tcp.payload.len() as u32);
+                                let _ = dev_tx
+                                    .write_all(&peer_ipv6_pkt(
+                                        tcp.source_port,
+                                        *pseq,
+                                        *pack,
+                                        TcpFlags { psh: true, ack: true, ..Default::default() },
+                                        &tcp.payload,
+                                    ))
+                                    .await;
+                                *pseq = pseq.wrapping_add(tcp.payload.len() as u32);
+                            }
+                        }
+                    }
+                }
+            });
+
+            let mut adapter = Adapter::try_new(
+                Box::new(TestTransport(adapter_end)),
+                IpAddr::V6(HOST_IP),
+                IpAddr::V6(PEER_IP),
+            )
+            .unwrap();
+            adapter.set_connect_timeout(Duration::from_millis(120));
+            let mut handle = adapter.to_async_handle();
+
+            let mut s_rst = handle.connect(PEER_PORT).await.unwrap();
+            let mut s_healthy = handle.connect(PEER_PORT).await.unwrap();
+            let mut s_local = handle.connect(PEER_PORT).await.unwrap();
+
+            // 3a) Peer RST on s_rst -> ConnectionReset, NOT AdapterClosedError.
+            let _ = rst_port_tx.send(());
+            let mut buf = [0u8; 16];
+            let err = s_rst.read(&mut buf).await.unwrap_err();
+            assert_eq!(err.kind(), std::io::ErrorKind::ConnectionReset);
+            assert!(!is_adapter_closed(&err));
+            assert!(
+                err.get_ref()
+                    .and_then(|e| e.downcast_ref::<AdapterClosedError>())
+                    .is_none()
+            );
+
+            // 3b) Single-stream connect timeout to silent port -> TimedOut, NOT AdapterClosedError.
+            let err = handle.connect(9999).await.unwrap_err();
+            assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
+            assert!(!is_adapter_closed(&err));
+
+            // 3c) Local write-shutdown & local close -> BrokenPipe, NOT AdapterClosedError.
+            s_local.shutdown().await.unwrap();
+            let err = s_local.write_all(b"nope").await.unwrap_err();
+            assert_eq!(err.kind(), std::io::ErrorKind::BrokenPipe);
+            assert!(!is_adapter_closed(&err));
+            s_local.close();
+            let err = s_local.write_all(b"nope2").await.unwrap_err();
+            assert_eq!(err.kind(), std::io::ErrorKind::BrokenPipe);
+            assert!(!is_adapter_closed(&err));
+            // Give driver a beat to process HandleMessage::Close and drop `tx`.
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            let err = s_local.read(&mut buf).await.unwrap_err();
+            assert_eq!(err.kind(), std::io::ErrorKind::BrokenPipe);
+            assert!(!is_adapter_closed(&err));
+
+            // 3d) Displaced UDP bind -> BrokenPipe, NOT AdapterClosedError.
+            let udp_old = handle.bind_udp(45000).await.unwrap();
+            let udp_new = handle.bind_udp(45000).await.unwrap();
+            let err = udp_old.recv().await.unwrap_err();
+            assert_eq!(err.kind(), std::io::ErrorKind::BrokenPipe);
+            assert!(!is_adapter_closed(&err));
+
+            // 3e) Oversized UDP send_to -> InvalidInput, NOT AdapterClosedError, and driver stays alive!
+            let err = udp_new
+                .send_to(50000, vec![0x99u8; crate::packets::MAX_UDP_PAYLOAD + 1])
+                .await
+                .unwrap_err();
+            assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+            assert!(!is_adapter_closed(&err));
+            assert!(!handle.is_closed());
+
+            // Sibling UDP socket and sibling TCP stream must continue working cleanly.
+            udp_new.send_to(50000, b"ping".to_vec()).await.unwrap();
+            let dg = tokio::time::timeout(Duration::from_secs(1), udp_new.recv())
+                .await
+                .expect("sibling UDP must stay alive after oversized send_to")
+                .unwrap();
+            assert_eq!(dg.data, b"ping");
+
+            s_healthy.write_all(b"still-alive").await.unwrap();
+            let mut echo = [0u8; 11];
+            tokio::time::timeout(Duration::from_secs(1), s_healthy.read_exact(&mut echo))
+                .await
+                .expect("sibling TCP must stay alive after RST, timeout, and oversized UDP")
+                .unwrap();
+            assert_eq!(&echo, b"still-alive");
+
+            handle.close().await.unwrap();
+            let _ = peer.await;
+        }
+
+        // 4) Mismatched IPv4/IPv6 AdapterHandle returns InvalidInput (NOT AdapterClosedError).
+        {
+            let (adapter_end, _test_end) = tokio::io::duplex(1024);
+            let adapter = Adapter::new(
+                Box::new(TestTransport(adapter_end)),
+                IpAddr::V4(std::net::Ipv4Addr::new(10, 0, 0, 1)),
+                IpAddr::V6(PEER_IP),
+            );
+            let mut handle = adapter.to_async_handle();
+            let err = handle.connect(PEER_PORT).await.unwrap_err();
+            assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+            assert!(!is_adapter_closed(&err));
+            let err = handle.bind_udp(0).await.unwrap_err();
+            assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+            assert!(!is_adapter_closed(&err));
+            assert!(!handle.is_closed());
+            handle.close().await.unwrap();
+        }
+    }
+
+    /// Dropping a `StreamHandle` immediately after `shutdown().await` while in
+    /// `FinWait1` or `FinWait2` must still retransmit an unacked FIN and ACK
+    /// the peer's late FIN cleanly.
+    #[tokio::test]
+    async fn stream_handle_drop_after_shutdown_completes_fin_wait_1_and_2() {
+        let (adapter_end, test_end) = tokio::io::duplex(1 << 18);
+        let (mut dev_rx, mut dev_tx) = tokio::io::split(test_end);
+
+        let (fin1_dropped_tx, fin1_dropped_rx) = oneshot::channel::<()>();
+        let (fin1_done_tx, fin1_done_rx) = oneshot::channel::<()>();
+        let (fin2_entered_tx, fin2_entered_rx) = oneshot::channel::<()>();
+        let (fin2_dropped_tx, fin2_dropped_rx) = oneshot::channel::<()>();
+
+        let peer = tokio::spawn(async move {
+            // Stream 1: test dropping in FinWait1 (drop first FIN, wait for retransmit, ACK + peer FIN, expect final ACK).
+            let syn1 = read_pkt(&mut dev_rx).await;
+            let hp1 = syn1.source_port;
+            let ack1 = syn1.sequence_number.wrapping_add(1);
+            dev_tx
+                .write_all(&peer_ipv6_pkt(
+                    hp1,
+                    PEER_ISN,
+                    ack1,
+                    TcpFlags {
+                        syn: true,
+                        ack: true,
+                        ..Default::default()
+                    },
+                    &[],
+                ))
+                .await
+                .unwrap();
+            let _ = read_pkt(&mut dev_rx).await; // handshake ACK
+
+            // Receive initial FIN from `stream1.shutdown()`, simulate packet loss, let client drop stream1.
+            let fin1_first = read_pkt(&mut dev_rx).await;
+            assert!(fin1_first.flags.fin);
+            let _ = fin1_dropped_rx.await;
+
+            // Even though client dropped `stream1`, driver must keep retransmitting FIN!
+            let fin1_retx = tokio::time::timeout(Duration::from_secs(2), read_pkt(&mut dev_rx))
+                .await
+                .expect("dropped FinWait1 stream must still retransmit unacked FIN");
+            assert!(fin1_retx.flags.fin);
+            assert_eq!(fin1_retx.sequence_number, fin1_first.sequence_number);
+
+            // Peer ACKs our FIN and sends peer FIN; client must still ACK peer FIN.
+            dev_tx
+                .write_all(&peer_ipv6_pkt(
+                    hp1,
+                    PEER_DATA_ISN,
+                    fin1_retx.sequence_number.wrapping_add(1),
+                    TcpFlags {
+                        fin: true,
+                        ack: true,
+                        ..Default::default()
+                    },
+                    &[],
+                ))
+                .await
+                .unwrap();
+            let ack_peer_fin1 = tokio::time::timeout(Duration::from_secs(2), read_pkt(&mut dev_rx))
+                .await
+                .expect("dropped FinWait1/2 stream must still ACK peer FIN");
+            assert!(ack_peer_fin1.flags.ack && !ack_peer_fin1.flags.fin);
+            assert_eq!(
+                ack_peer_fin1.acknowledgment_number,
+                PEER_DATA_ISN.wrapping_add(1)
+            );
+            let _ = fin1_done_tx.send(());
+
+            // Stream 2: test dropping in FinWait2 before peer FIN arrives.
+            let syn2 = read_pkt(&mut dev_rx).await;
+            let hp2 = syn2.source_port;
+            let ack2 = syn2.sequence_number.wrapping_add(1);
+            dev_tx
+                .write_all(&peer_ipv6_pkt(
+                    hp2,
+                    PEER_ISN,
+                    ack2,
+                    TcpFlags {
+                        syn: true,
+                        ack: true,
+                        ..Default::default()
+                    },
+                    &[],
+                ))
+                .await
+                .unwrap();
+            let _ = read_pkt(&mut dev_rx).await; // handshake ACK
+
+            let fin2 = read_pkt(&mut dev_rx).await;
+            assert!(fin2.flags.fin);
+            // ACK client FIN so client enters FinWait2.
+            dev_tx
+                .write_all(&peer_ipv6_pkt(
+                    hp2,
+                    PEER_DATA_ISN,
+                    fin2.sequence_number.wrapping_add(1),
+                    TcpFlags {
+                        ack: true,
+                        ..Default::default()
+                    },
+                    &[],
+                ))
+                .await
+                .unwrap();
+            let _ = fin2_entered_tx.send(());
+            let _ = fin2_dropped_rx.await;
+            tokio::time::sleep(Duration::from_millis(25)).await;
+
+            // Peer sends late data + peer FIN after client already dropped `stream2`.
+            let late = b"late-fin2";
+            dev_tx
+                .write_all(&peer_ipv6_pkt(
+                    hp2,
+                    PEER_DATA_ISN,
+                    fin2.sequence_number.wrapping_add(1),
+                    TcpFlags {
+                        psh: true,
+                        fin: true,
+                        ack: true,
+                        ..Default::default()
+                    },
+                    late,
+                ))
+                .await
+                .unwrap();
+            let ack_peer_fin2 = tokio::time::timeout(Duration::from_secs(2), read_pkt(&mut dev_rx))
+                .await
+                .expect("dropped FinWait2 stream must still ACK late peer FIN");
+            assert!(ack_peer_fin2.flags.ack && !ack_peer_fin2.flags.fin);
+            assert_eq!(
+                ack_peer_fin2.acknowledgment_number,
+                PEER_DATA_ISN.wrapping_add(late.len() as u32 + 1)
+            );
+            (dev_rx, dev_tx)
+        });
+
+        let adapter = Adapter::try_new(
+            Box::new(TestTransport(adapter_end)),
+            IpAddr::V6(HOST_IP),
+            IpAddr::V6(PEER_IP),
+        )
+        .unwrap();
+        let mut handle = adapter.to_async_handle();
+
+        // Stream 1: shutdown then drop while in FinWait1.
+        let mut s1 = handle.connect(PEER_PORT).await.unwrap();
+        s1.shutdown().await.unwrap();
+        drop(s1);
+        let _ = fin1_dropped_tx.send(());
+        let _ = fin1_done_rx.await;
+
+        // Stream 2: shutdown, wait for peer to ACK into FinWait2, then drop before peer FIN.
+        let mut s2 = handle.connect(PEER_PORT).await.unwrap();
+        s2.shutdown().await.unwrap();
+        let _ = fin2_entered_rx.await;
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        drop(s2);
+        let _ = fin2_dropped_tx.send(());
+
+        let _transport = peer.await.unwrap();
+        handle.close().await.unwrap();
+    }
+
+    /// `write_all(non_empty) -> shutdown().await -> drop(stream)` while the
+    /// written data is still unacknowledged must NOT bypass `FinWait1`/`FinWait2`:
+    /// after the peer ACKs the data, the emitted FIN is retransmitted if lost
+    /// and the peer's late FIN is still ACKed.
+    #[tokio::test]
+    async fn stream_handle_write_all_shutdown_drop_with_unacked_data_completes_fin_wait_1() {
+        let (adapter_end, test_end) = tokio::io::duplex(1 << 18);
+        let (mut dev_rx, mut dev_tx) = tokio::io::split(test_end);
+        let (dropped_tx, dropped_rx) = oneshot::channel::<()>();
+
+        let peer = tokio::spawn(async move {
+            let syn = read_pkt(&mut dev_rx).await;
+            assert!(syn.flags.syn);
+            let hp = syn.source_port;
+            let isn_ack = syn.sequence_number.wrapping_add(1);
+            dev_tx
+                .write_all(&peer_ipv6_pkt(
+                    hp,
+                    PEER_ISN,
+                    isn_ack,
+                    TcpFlags {
+                        syn: true,
+                        ack: true,
+                        ..Default::default()
+                    },
+                    &[],
+                ))
+                .await
+                .unwrap();
+            let _hs_ack = read_pkt(&mut dev_rx).await;
+
+            // Receive request payload WITHOUT ACKing it yet while client runs `shutdown().await` + `drop(stream)`.
+            let psh = read_pkt(&mut dev_rx).await;
+            assert_eq!(psh.payload, b"request-payload");
+            let data_end = psh.sequence_number.wrapping_add(psh.payload.len() as u32);
+
+            // Wait until client has finished `shutdown().await` and dropped `stream`, and give the
+            // driver a beat to process `HandleMessage::Close` while `b"request-payload"` is unacked.
+            let _ = dropped_rx.await;
+            tokio::time::sleep(Duration::from_millis(25)).await;
+
+            // Now ACK the request payload: driver drains into `FinWait1` and sends FIN.
+            dev_tx
+                .write_all(&peer_ipv6_pkt(
+                    hp,
+                    PEER_DATA_ISN,
+                    data_end,
+                    TcpFlags {
+                        ack: true,
+                        ..Default::default()
+                    },
+                    &[],
+                ))
+                .await
+                .unwrap();
+
+            // Read initial FIN (may arrive after a data retransmit if RTO ticked first).
+            let fin1 = loop {
+                let pkt = tokio::time::timeout(Duration::from_secs(2), read_pkt(&mut dev_rx))
+                    .await
+                    .expect("FIN must arrive after data is ACKed");
+                if pkt.flags.fin {
+                    break pkt;
+                }
+            };
+            assert_eq!(fin1.sequence_number, data_end);
+
+            // Drop the first FIN (don't ACK it): client must retransmit FIN!
+            let fin_retx = tokio::time::timeout(Duration::from_secs(2), read_pkt(&mut dev_rx))
+                .await
+                .expect("write_all+shutdown+drop stream must retransmit lost FIN in FinWait1");
+            assert!(fin_retx.flags.fin);
+            assert_eq!(fin_retx.sequence_number, data_end);
+
+            // ACK our FIN and send peer FIN; client must ACK peer FIN cleanly.
+            dev_tx
+                .write_all(&peer_ipv6_pkt(
+                    hp,
+                    PEER_DATA_ISN,
+                    data_end.wrapping_add(1),
+                    TcpFlags {
+                        fin: true,
+                        ack: true,
+                        ..Default::default()
+                    },
+                    &[],
+                ))
+                .await
+                .unwrap();
+            let ack_peer_fin = tokio::time::timeout(Duration::from_secs(2), read_pkt(&mut dev_rx))
+                .await
+                .expect("write_all+shutdown+drop stream must still ACK peer FIN");
+            assert!(ack_peer_fin.flags.ack && !ack_peer_fin.flags.fin);
+            assert_eq!(
+                ack_peer_fin.acknowledgment_number,
+                PEER_DATA_ISN.wrapping_add(1)
+            );
+            (dev_rx, dev_tx)
+        });
+
+        let adapter = Adapter::try_new(
+            Box::new(TestTransport(adapter_end)),
+            IpAddr::V6(HOST_IP),
+            IpAddr::V6(PEER_IP),
+        )
+        .unwrap();
+        let mut handle = adapter.to_async_handle();
+
+        let mut s = handle.connect(PEER_PORT).await.unwrap();
+        s.write_all(b"request-payload").await.unwrap();
+        s.shutdown().await.unwrap();
+        drop(s);
+        let _ = dropped_tx.send(());
+
+        let _transport = peer.await.unwrap();
+        handle.close().await.unwrap();
     }
 }

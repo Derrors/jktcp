@@ -174,20 +174,31 @@ impl Ipv4Packet {
         })
     }
 
-    pub fn create(
+    /// Build an IPv4 packet, validating that `20 + payload.len() <= u16::MAX`.
+    pub fn try_create(
         source: Ipv4Addr,
         destination: Ipv4Addr,
         protocol: ProtocolNumber,
         ttl: u8,
         payload: &[u8],
-    ) -> Vec<u8> {
+    ) -> Result<Vec<u8>, std::io::Error> {
         let ihl: u8 = 5;
-        let total_length = (ihl as usize * 4 + payload.len()) as u16;
+        let hdr_len = ihl as usize * 4;
+        let total_len = hdr_len
+            .checked_add(payload.len())
+            .filter(|&n| n <= usize::from(u16::MAX))
+            .ok_or_else(|| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "IPv4 packet length exceeds u16::MAX",
+                )
+            })?;
+        let total_length = total_len as u16;
         let identification: u16 = 0;
         let flags_fragment: u16 = 0;
         let header_checksum: u16 = 0;
 
-        let mut packet = vec![0; total_length as usize];
+        let mut packet = vec![0; total_len];
         packet[0] = (4 << 4) | (ihl & 0x0F);
         packet[1] = 0;
         packet[2..4].copy_from_slice(&total_length.to_be_bytes());
@@ -201,7 +212,18 @@ impl Ipv4Packet {
         packet[20..].copy_from_slice(payload);
 
         Self::apply_checksum(&mut packet);
-        packet
+        Ok(packet)
+    }
+
+    pub fn create(
+        source: Ipv4Addr,
+        destination: Ipv4Addr,
+        protocol: ProtocolNumber,
+        ttl: u8,
+        payload: &[u8],
+    ) -> Vec<u8> {
+        Self::try_create(source, destination, protocol, ttl, payload)
+            .expect("IPv4 packet length exceeds u16::MAX")
     }
 
     fn apply_checksum(packet: &mut [u8]) {
@@ -382,13 +404,20 @@ impl Ipv6Packet {
         })
     }
 
-    pub fn create(
+    /// Build an IPv6 packet, validating that `payload.len() <= u16::MAX`.
+    pub fn try_create(
         source: Ipv6Addr,
         destination: Ipv6Addr,
         next_header: ProtocolNumber,
         hop_limit: u8,
         payload: &[u8],
-    ) -> Vec<u8> {
+    ) -> Result<Vec<u8>, std::io::Error> {
+        let payload_len = u16::try_from(payload.len()).map_err(|_| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "IPv6 payload length exceeds u16::MAX",
+            )
+        })?;
         let mut packet = Vec::with_capacity(40 + payload.len());
 
         // Version (6) and Traffic Class (0)
@@ -401,7 +430,7 @@ impl Ipv6Packet {
         packet.extend_from_slice(&flow_label.to_be_bytes()[..]);
 
         // Payload Length (length of the payload only)
-        packet.extend_from_slice(&(payload.len() as u16).to_be_bytes());
+        packet.extend_from_slice(&payload_len.to_be_bytes());
 
         // Next Header and Hop Limit
         packet.push(next_header as u8);
@@ -414,7 +443,18 @@ impl Ipv6Packet {
         // Payload
         packet.extend_from_slice(payload);
 
-        packet
+        Ok(packet)
+    }
+
+    pub fn create(
+        source: Ipv6Addr,
+        destination: Ipv6Addr,
+        next_header: ProtocolNumber,
+        hop_limit: u8,
+        payload: &[u8],
+    ) -> Vec<u8> {
+        Self::try_create(source, destination, next_header, hop_limit, payload)
+            .expect("IPv6 payload length exceeds u16::MAX")
     }
 }
 
@@ -553,11 +593,16 @@ impl TcpPacket {
         })
     }
 
-    /// Build a TCP segment. `options` is appended verbatim and then
-    /// NOP-padded (kind=1) up to a 4-byte boundary; pass `&[]` if you don't
-    /// need any. See [`window_scale_option`] for a wscale builder.
+    /// Build a TCP segment, returning `InvalidInput` if `source_ip` and
+    /// `destination_ip` have different IP address families, if `options` exceed
+    /// the 40-byte TCP option ceiling, or if the segment length exceeds
+    /// `u16::MAX`.
+    ///
+    /// `options` is appended verbatim and then NOP-padded (kind=1) up to a
+    /// 4-byte boundary; pass `&[]` if you don't need any. See
+    /// [`window_scale_option`] for a wscale builder.
     #[allow(clippy::too_many_arguments)]
-    pub fn create(
+    pub fn try_create(
         source_ip: IpAddr,
         destination_ip: IpAddr,
         source_port: u16,
@@ -568,13 +613,39 @@ impl TcpPacket {
         window_size: u16,
         options: &[u8],
         payload: &[u8],
-    ) -> Vec<u8> {
+    ) -> Result<Vec<u8>, std::io::Error> {
+        if source_ip.is_ipv4() != destination_ip.is_ipv4() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "Source and destination IP versions must match",
+            ));
+        }
+
         // TCP options must end on a 4-byte boundary; pad with NOPs (kind 1).
         let pad = (4 - options.len() % 4) % 4;
-        let opt_total = options.len() + pad;
+        let opt_total = options
+            .len()
+            .checked_add(pad)
+            .filter(|&n| n <= 40)
+            .ok_or_else(|| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "TCP options exceed 40-byte maximum",
+                )
+            })?;
         debug_assert!(opt_total.is_multiple_of(4));
+        let total_len = 20usize
+            .checked_add(opt_total)
+            .and_then(|n| n.checked_add(payload.len()))
+            .filter(|&n| n <= usize::from(u16::MAX))
+            .ok_or_else(|| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "TCP segment length exceeds u16::MAX",
+                )
+            })?;
         let data_offset = 5_u8 + (opt_total / 4) as u8;
-        let mut packet = Vec::with_capacity(20 + opt_total + payload.len());
+        let mut packet = Vec::with_capacity(total_len);
 
         // Source and Destination Ports
         packet.extend_from_slice(&source_port.to_be_bytes());
@@ -610,12 +681,43 @@ impl TcpPacket {
                 let dest_bytes = dest.octets();
                 Self::calculate_checksum(&packet, &src_bytes, &dest_bytes, true)
             }
-            _ => panic!("Source and destination IP versions must match"),
+            _ => unreachable!("IP version match validated above"),
         };
 
         packet[16..18].copy_from_slice(&checksum.to_be_bytes());
 
-        packet
+        Ok(packet)
+    }
+
+    /// Build a TCP segment. `options` is appended verbatim and then
+    /// NOP-padded (kind=1) up to a 4-byte boundary; pass `&[]` if you don't
+    /// need any. See [`window_scale_option`] for a wscale builder.
+    #[allow(clippy::too_many_arguments)]
+    pub fn create(
+        source_ip: IpAddr,
+        destination_ip: IpAddr,
+        source_port: u16,
+        destination_port: u16,
+        sequence_number: u32,
+        acknowledgment_number: u32,
+        flags: TcpFlags,
+        window_size: u16,
+        options: &[u8],
+        payload: &[u8],
+    ) -> Vec<u8> {
+        Self::try_create(
+            source_ip,
+            destination_ip,
+            source_port,
+            destination_port,
+            sequence_number,
+            acknowledgment_number,
+            flags,
+            window_size,
+            options,
+            payload,
+        )
+        .expect("invalid TCP packet parameters")
     }
 
     fn calculate_checksum(
@@ -789,6 +891,16 @@ impl std::fmt::Debug for TcpPacket {
     }
 }
 
+/// Maximum UDP payload size encodable in the 16-bit UDP length field (`65535 - 8 = 65527` bytes).
+///
+/// Over IPv6 this is also the exact datagram payload limit (IPv6 `payload_length` excludes the
+/// 40-byte IPv6 header). Over IPv4 the 20-byte IPv4 header is included in `total_length`, so the
+/// IPv4 datagram payload limit is [`MAX_IPV4_UDP_PAYLOAD`] (`65507` bytes).
+pub const MAX_UDP_PAYLOAD: usize = (u16::MAX as usize) - 8;
+
+/// Maximum UDP payload size encodable inside an IPv4 packet (`65535 - 20 - 8 = 65507` bytes).
+pub const MAX_IPV4_UDP_PAYLOAD: usize = (u16::MAX as usize) - 20 - 8;
+
 pub struct UdpPacket {
     pub source_port: u16,
     pub destination_port: u16,
@@ -819,16 +931,36 @@ impl UdpPacket {
         })
     }
 
-    /// Build a UDP datagram with the checksum filled in.
-    pub fn create(
+    /// Build a UDP datagram with the checksum filled in, returning `InvalidInput`
+    /// if `source_ip` and `destination_ip` have different IP address families or
+    /// if `8 + payload.len() > u16::MAX` (`payload.len() > MAX_UDP_PAYLOAD`).
+    pub fn try_create(
         source_ip: IpAddr,
         destination_ip: IpAddr,
         source_port: u16,
         destination_port: u16,
         payload: &[u8],
-    ) -> Vec<u8> {
-        let length = (8 + payload.len()) as u16;
-        let mut packet = Vec::with_capacity(length as usize);
+    ) -> Result<Vec<u8>, std::io::Error> {
+        if source_ip.is_ipv4() != destination_ip.is_ipv4() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "source and destination IP versions must match",
+            ));
+        }
+        let total_len = 8usize
+            .checked_add(payload.len())
+            .filter(|&n| n <= usize::from(u16::MAX))
+            .ok_or_else(|| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!(
+                        "UDP payload length {} exceeds maximum {MAX_UDP_PAYLOAD}",
+                        payload.len()
+                    ),
+                )
+            })?;
+        let length = total_len as u16;
+        let mut packet = Vec::with_capacity(total_len);
         packet.extend_from_slice(&source_port.to_be_bytes());
         packet.extend_from_slice(&destination_port.to_be_bytes());
         packet.extend_from_slice(&length.to_be_bytes());
@@ -842,13 +974,31 @@ impl UdpPacket {
             (IpAddr::V6(src), IpAddr::V6(dst)) => {
                 Self::checksum(&packet, &src.octets(), &dst.octets(), true)
             }
-            _ => panic!("source and destination IP versions must match"),
+            _ => unreachable!("IP version match validated above"),
         };
         // For IPv4 a zero checksum means "not computed"; for IPv6 a computed
         // checksum of 0 is transmitted as 0xFFFF.
         let checksum = if checksum == 0 { 0xFFFF } else { checksum };
         packet[6..8].copy_from_slice(&checksum.to_be_bytes());
-        packet
+        Ok(packet)
+    }
+
+    /// Build a UDP datagram with the checksum filled in.
+    pub fn create(
+        source_ip: IpAddr,
+        destination_ip: IpAddr,
+        source_port: u16,
+        destination_port: u16,
+        payload: &[u8],
+    ) -> Vec<u8> {
+        Self::try_create(
+            source_ip,
+            destination_ip,
+            source_port,
+            destination_port,
+            payload,
+        )
+        .expect("invalid UDP packet parameters")
     }
 
     fn checksum(packet: &[u8], source_ip: &[u8], destination_ip: &[u8], _is_ipv6: bool) -> u16 {
@@ -1127,5 +1277,139 @@ mod tests {
         let err = TcpPacket::parse(&truncated)
             .expect_err("TCP data_offset=60 on 20-byte slice must be rejected");
         assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+    }
+
+    #[test]
+    fn udp_try_create_enforces_length_and_ip_family_bounds() {
+        let v4_a = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1));
+        let v4_b = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2));
+        let v6_a = IpAddr::V6(Ipv6Addr::new(0xfd00, 0, 0, 0, 0, 0, 0, 1));
+        let v6_b = IpAddr::V6(Ipv6Addr::new(0xfd00, 0, 0, 0, 0, 0, 0, 2));
+
+        // Exact maximum UDP payload (65527 bytes -> 65535 wire length) succeeds.
+        let max_payload = vec![0x5Au8; MAX_UDP_PAYLOAD];
+        let raw_v6 = UdpPacket::try_create(v6_a, v6_b, 40000, 50000, &max_payload)
+            .expect("MAX_UDP_PAYLOAD must succeed on IPv6");
+        assert_eq!(raw_v6.len(), usize::from(u16::MAX));
+        let parsed = UdpPacket::parse(&raw_v6).unwrap();
+        assert_eq!(parsed.length, u16::MAX);
+        assert_eq!(parsed.payload.len(), MAX_UDP_PAYLOAD);
+
+        let raw_v4 = UdpPacket::try_create(v4_a, v4_b, 40000, 50000, &max_payload)
+            .expect("MAX_UDP_PAYLOAD must succeed at UDP layer");
+        assert_eq!(raw_v4.len(), usize::from(u16::MAX));
+
+        // One byte over the 16-bit UDP length ceiling must fail with InvalidInput (no u16 wrap).
+        let oversized = vec![0xA5u8; MAX_UDP_PAYLOAD + 1];
+        for (src, dst) in [(v6_a, v6_b), (v4_a, v4_b)] {
+            let err = UdpPacket::try_create(src, dst, 40000, 50000, &oversized)
+                .expect_err("oversized UDP payload must be rejected");
+            assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+        }
+
+        // Mixed IPv4/IPv6 endpoints must fail with InvalidInput instead of panicking.
+        for (src, dst) in [(v4_a, v6_b), (v6_a, v4_b)] {
+            let err = UdpPacket::try_create(src, dst, 1234, 5678, b"hi")
+                .expect_err("mismatched IP families must be rejected");
+            assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+        }
+    }
+
+    #[test]
+    fn ip_and_tcp_try_create_enforce_length_options_and_family_bounds() {
+        let v4_a = Ipv4Addr::new(10, 0, 0, 1);
+        let v4_b = Ipv4Addr::new(10, 0, 0, 2);
+        let v6_a = Ipv6Addr::new(0xfd00, 0, 0, 0, 0, 0, 0, 1);
+        let v6_b = Ipv6Addr::new(0xfd00, 0, 0, 0, 0, 0, 0, 2);
+
+        // IPv4 total_length includes the 20-byte header -> max payload is 65515 (= 8 + 65507).
+        let max_v4_payload = vec![0x11u8; usize::from(u16::MAX) - 20];
+        let v4_pkt = Ipv4Packet::try_create(v4_a, v4_b, ProtocolNumber::Udp, 64, &max_v4_payload)
+            .expect("65515-byte IPv4 payload must succeed");
+        assert_eq!(v4_pkt.len(), usize::from(u16::MAX));
+        assert_eq!(Ipv4Packet::parse(&v4_pkt).unwrap().total_length, u16::MAX);
+
+        let over_v4 = vec![0x11u8; usize::from(u16::MAX) - 19];
+        let err = Ipv4Packet::try_create(v4_a, v4_b, ProtocolNumber::Udp, 64, &over_v4)
+            .expect_err("65516-byte IPv4 payload must fail");
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+
+        // IPv6 payload_length excludes the 40-byte header -> max payload is 65535.
+        let max_v6_payload = vec![0x22u8; usize::from(u16::MAX)];
+        let v6_pkt = Ipv6Packet::try_create(v6_a, v6_b, ProtocolNumber::Udp, 64, &max_v6_payload)
+            .expect("65535-byte IPv6 payload must succeed");
+        assert_eq!(v6_pkt.len(), 40 + usize::from(u16::MAX));
+        assert!(matches!(
+            Ipv6Packet::parse(&v6_pkt, &None),
+            IpParseError::Ok { packet, bytes_consumed }
+                if packet.payload_length == u16::MAX && bytes_consumed == 40 + usize::from(u16::MAX)
+        ));
+
+        let over_v6 = vec![0x22u8; usize::from(u16::MAX) + 1];
+        let err = Ipv6Packet::try_create(v6_a, v6_b, ProtocolNumber::Udp, 64, &over_v6)
+            .expect_err("65536-byte IPv6 payload must fail");
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+
+        // TcpPacket::try_create rejects mixed IP families, oversized options (>40 bytes), and >65535 total bytes.
+        let flags = TcpFlags {
+            ack: true,
+            ..Default::default()
+        };
+        for (src, dst) in [
+            (IpAddr::V4(v4_a), IpAddr::V6(v6_b)),
+            (IpAddr::V6(v6_a), IpAddr::V4(v4_b)),
+        ] {
+            let err = TcpPacket::try_create(src, dst, 1000, 2000, 1, 1, flags, 1024, &[], b"ok")
+                .expect_err("mismatched IP families in TcpPacket::try_create must fail");
+            assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+        }
+
+        let too_many_opts = vec![1u8; 41];
+        let err = TcpPacket::try_create(
+            IpAddr::V6(v6_a),
+            IpAddr::V6(v6_b),
+            1000,
+            2000,
+            1,
+            1,
+            flags,
+            1024,
+            &too_many_opts,
+            &[],
+        )
+        .expect_err(">40 bytes of TCP options must fail");
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+
+        let max_tcp_payload = vec![0x33u8; usize::from(u16::MAX) - 20];
+        let ok_tcp = TcpPacket::try_create(
+            IpAddr::V6(v6_a),
+            IpAddr::V6(v6_b),
+            1000,
+            2000,
+            1,
+            1,
+            flags,
+            1024,
+            &[],
+            &max_tcp_payload,
+        )
+        .expect("max TCP segment size must succeed");
+        assert_eq!(ok_tcp.len(), usize::from(u16::MAX));
+
+        let over_tcp = vec![0x33u8; usize::from(u16::MAX) - 19];
+        let err = TcpPacket::try_create(
+            IpAddr::V6(v6_a),
+            IpAddr::V6(v6_b),
+            1000,
+            2000,
+            1,
+            1,
+            flags,
+            1024,
+            &[],
+            &over_tcp,
+        )
+        .expect_err("oversized TCP segment must fail");
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
     }
 }
