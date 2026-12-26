@@ -34,6 +34,30 @@ pub struct Ipv4Packet {
 }
 
 impl Ipv4Packet {
+    /// Zero-allocation inbound IPv4 parser returning `(protocol, payload_slice)`
+    /// borrowed directly from `packet` along with the total consumed byte count.
+    pub(crate) fn parse_ref(packet: &[u8]) -> IpParseError<(u8, &[u8])> {
+        if packet.len() < 20 {
+            return IpParseError::NotEnough;
+        }
+        let version_ihl = packet[0];
+        if (version_ihl >> 4) != 4 {
+            return IpParseError::Invalid;
+        }
+        let ihl = ((version_ihl & 0x0F) as usize) * 4;
+        let total_length = u16::from_be_bytes([packet[2], packet[3]]) as usize;
+        if ihl < 20 || total_length < ihl {
+            return IpParseError::Invalid;
+        }
+        if packet.len() < total_length {
+            return IpParseError::NotEnough;
+        }
+        IpParseError::Ok {
+            packet: (packet[9], &packet[ihl..total_length]),
+            bytes_consumed: total_length,
+        }
+    }
+
     pub fn parse(packet: &[u8]) -> Option<Self> {
         if packet.len() < 20 {
             return None;
@@ -266,6 +290,27 @@ pub(crate) enum IpParseError<T> {
 }
 
 impl Ipv6Packet {
+    /// Zero-allocation inbound IPv6 parser returning `(next_header, payload_slice)`
+    /// borrowed directly from `packet` along with the total consumed byte count.
+    pub(crate) fn parse_ref(packet: &[u8]) -> IpParseError<(u8, &[u8])> {
+        if packet.len() < 40 {
+            return IpParseError::NotEnough;
+        }
+        if (packet[0] >> 4) != 6 {
+            return IpParseError::Invalid;
+        }
+        let payload_length = u16::from_be_bytes([packet[4], packet[5]]) as usize;
+        let total_packet_len = 40 + payload_length;
+        if packet.len() < total_packet_len {
+            return IpParseError::NotEnough;
+        }
+        IpParseError::Ok {
+            packet: (packet[6], &packet[40..total_packet_len]),
+            bytes_consumed: total_packet_len,
+        }
+    }
+
+    #[allow(dead_code)]
     pub(crate) fn parse(packet: &[u8], log: &Option<PcapLog>) -> IpParseError<Ipv6Packet> {
         if packet.len() < 40 {
             return IpParseError::NotEnough;
@@ -312,10 +357,7 @@ impl Ipv6Packet {
         let payload = packet[40..total_packet_len].to_vec();
 
         if let Some(log) = log {
-            let mut log_packet = Vec::new();
-            log_packet.extend_from_slice(&packet[..40]);
-            log_packet.extend_from_slice(&payload);
-            crate::log_packet(log, &log_packet);
+            crate::log_packet(log, &packet[..total_packet_len]);
         }
 
         IpParseError::Ok {
@@ -536,8 +578,25 @@ pub struct TcpPacket {
     pub payload: Vec<u8>, // TCP payload
 }
 
+/// Borrowed view of a parsed TCP segment (zero allocations for inbound parsing).
+pub(crate) struct TcpPacketRef<'a> {
+    pub source_port: u16,
+    pub destination_port: u16,
+    pub sequence_number: u32,
+    pub acknowledgment_number: u32,
+    pub data_offset: u8,
+    pub flags: TcpFlags,
+    pub window_size: u16,
+    pub checksum: u16,
+    pub urgent_pointer: u16,
+    pub options: &'a [u8],
+    pub payload: &'a [u8],
+}
+
 impl TcpPacket {
-    pub fn parse(packet: &[u8]) -> Result<Self, std::io::Error> {
+    /// Zero-allocation inbound TCP parser returning borrowed `options` and
+    /// `payload` slices into `packet`.
+    pub(crate) fn parse_ref(packet: &[u8]) -> Result<TcpPacketRef<'_>, std::io::Error> {
         if packet.len() < 20 {
             debug!("Got an invalid TCP header");
             return Err(std::io::Error::new(
@@ -557,7 +616,6 @@ impl TcpPacket {
         let checksum = u16::from_be_bytes([packet[16], packet[17]]);
         let urgent_pointer = u16::from_be_bytes([packet[18], packet[19]]);
 
-        // Parse options if the header is longer than 20 bytes
         let options_end = data_offset as usize;
         if options_end < 20 || options_end > packet.len() {
             debug!(
@@ -569,16 +627,8 @@ impl TcpPacket {
                 "Invalid TCP data offset",
             ));
         }
-        let options = if options_end > 20 {
-            packet[20..options_end].to_vec()
-        } else {
-            Vec::new()
-        };
 
-        // Payload starts after the header
-        let payload = packet[options_end..].to_vec();
-
-        Ok(Self {
+        Ok(TcpPacketRef {
             source_port,
             destination_port,
             sequence_number,
@@ -588,8 +638,25 @@ impl TcpPacket {
             window_size,
             checksum,
             urgent_pointer,
-            options,
-            payload,
+            options: &packet[20..options_end],
+            payload: &packet[options_end..],
+        })
+    }
+
+    pub fn parse(packet: &[u8]) -> Result<Self, std::io::Error> {
+        let parsed = Self::parse_ref(packet)?;
+        Ok(Self {
+            source_port: parsed.source_port,
+            destination_port: parsed.destination_port,
+            sequence_number: parsed.sequence_number,
+            acknowledgment_number: parsed.acknowledgment_number,
+            data_offset: parsed.data_offset,
+            flags: parsed.flags,
+            window_size: parsed.window_size,
+            checksum: parsed.checksum,
+            urgent_pointer: parsed.urgent_pointer,
+            options: parsed.options.to_vec(),
+            payload: parsed.payload.to_vec(),
         })
     }
 
@@ -909,8 +976,19 @@ pub struct UdpPacket {
     pub payload: Vec<u8>,
 }
 
+/// Borrowed view of a parsed UDP datagram (zero allocations for inbound parsing).
+pub(crate) struct UdpPacketRef<'a> {
+    pub source_port: u16,
+    pub destination_port: u16,
+    pub length: u16,
+    pub checksum: u16,
+    pub payload: &'a [u8],
+}
+
 impl UdpPacket {
-    pub fn parse(packet: &[u8]) -> Result<Self, std::io::Error> {
+    /// Zero-allocation inbound UDP parser returning a borrowed `payload` slice
+    /// into `packet`.
+    pub(crate) fn parse_ref(packet: &[u8]) -> Result<UdpPacketRef<'_>, std::io::Error> {
         if packet.len() < 8 {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
@@ -921,13 +999,23 @@ impl UdpPacket {
         let destination_port = u16::from_be_bytes([packet[2], packet[3]]);
         let length = u16::from_be_bytes([packet[4], packet[5]]);
         let checksum = u16::from_be_bytes([packet[6], packet[7]]);
-        let payload = packet[8..].to_vec();
-        Ok(Self {
+        Ok(UdpPacketRef {
             source_port,
             destination_port,
             length,
             checksum,
-            payload,
+            payload: &packet[8..],
+        })
+    }
+
+    pub fn parse(packet: &[u8]) -> Result<Self, std::io::Error> {
+        let parsed = Self::parse_ref(packet)?;
+        Ok(Self {
+            source_port: parsed.source_port,
+            destination_port: parsed.destination_port,
+            length: parsed.length,
+            checksum: parsed.checksum,
+            payload: parsed.payload.to_vec(),
         })
     }
 
@@ -1411,5 +1499,131 @@ mod tests {
         )
         .expect_err("oversized TCP segment must fail");
         assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+    }
+
+    #[test]
+    fn borrowed_parsers_match_owned_parsers_and_validate_bounds() {
+        // 1) IPv4 borrowed parser (with options + trailing bytes, plus truncation/invalid checks).
+        let mut v4_opts = vec![0u8; 30];
+        v4_opts[0] = (4 << 4) | 6; // ihl = 24
+        v4_opts[2..4].copy_from_slice(&27u16.to_be_bytes());
+        v4_opts[9] = ProtocolNumber::Tcp as u8;
+        v4_opts[20..24].copy_from_slice(&[1, 2, 3, 4]);
+        v4_opts[24..27].copy_from_slice(b"abc");
+        v4_opts[27..30].copy_from_slice(b"XYZ");
+        match Ipv4Packet::parse_ref(&v4_opts) {
+            IpParseError::Ok {
+                packet: (proto, payload),
+                bytes_consumed,
+            } => {
+                assert_eq!(proto, ProtocolNumber::Tcp as u8);
+                assert_eq!(payload, b"abc");
+                assert_eq!(bytes_consumed, 27);
+                assert_eq!(payload.as_ptr(), v4_opts[24..].as_ptr());
+            }
+            other => panic!("expected Ok, got {other:?}"),
+        }
+        assert!(matches!(
+            Ipv4Packet::parse_ref(&v4_opts[..19]),
+            IpParseError::NotEnough
+        ));
+        assert!(matches!(
+            Ipv4Packet::parse_ref(&v4_opts[..26]),
+            IpParseError::NotEnough
+        ));
+        let mut bad_ver = v4_opts.clone();
+        bad_ver[0] = (6 << 4) | 5;
+        assert!(matches!(
+            Ipv4Packet::parse_ref(&bad_ver),
+            IpParseError::Invalid
+        ));
+        let mut bad_ihl = v4_opts.clone();
+        bad_ihl[0] = (4 << 4) | 4;
+        assert!(matches!(
+            Ipv4Packet::parse_ref(&bad_ihl),
+            IpParseError::Invalid
+        ));
+        let mut bad_tot = v4_opts.clone();
+        bad_tot[2..4].copy_from_slice(&20u16.to_be_bytes()); // < ihl=24
+        assert!(matches!(
+            Ipv4Packet::parse_ref(&bad_tot),
+            IpParseError::Invalid
+        ));
+
+        // 2) IPv6 borrowed parser (valid + trailer, truncation, wrong version).
+        let v6_a = Ipv6Addr::new(0xfd00, 0, 0, 0, 0, 0, 0, 1);
+        let v6_b = Ipv6Addr::new(0xfd00, 0, 0, 0, 0, 0, 0, 2);
+        let mut v6 = Ipv6Packet::create(v6_a, v6_b, ProtocolNumber::Udp, 64, b"payload");
+        let exact_len = v6.len();
+        v6.extend_from_slice(b"NEXT");
+        match Ipv6Packet::parse_ref(&v6) {
+            IpParseError::Ok {
+                packet: (nh, payload),
+                bytes_consumed,
+            } => {
+                assert_eq!(nh, ProtocolNumber::Udp as u8);
+                assert_eq!(payload, b"payload");
+                assert_eq!(bytes_consumed, exact_len);
+                assert_eq!(payload.as_ptr(), v6[40..].as_ptr());
+            }
+            other => panic!("expected Ok, got {other:?}"),
+        }
+        assert!(matches!(
+            Ipv6Packet::parse_ref(&v6[..39]),
+            IpParseError::NotEnough
+        ));
+        assert!(matches!(
+            Ipv6Packet::parse_ref(&v6[..exact_len - 1]),
+            IpParseError::NotEnough
+        ));
+        let mut bad_v6 = v6.clone();
+        bad_v6[0] = 4 << 4;
+        assert!(matches!(
+            Ipv6Packet::parse_ref(&bad_v6),
+            IpParseError::Invalid
+        ));
+
+        // 3) TCP borrowed parser matches owned parser and borrows zero-copy slices.
+        let tcp_bytes = TcpPacket::create(
+            IpAddr::V6(v6_a),
+            IpAddr::V6(v6_b),
+            1234,
+            5678,
+            42,
+            99,
+            TcpFlags {
+                psh: true,
+                ack: true,
+                ..Default::default()
+            },
+            4096,
+            &window_scale_option(4),
+            b"hello-tcp",
+        );
+        let tcp_ref = TcpPacket::parse_ref(&tcp_bytes).unwrap();
+        let tcp_owned = TcpPacket::parse(&tcp_bytes).unwrap();
+        assert_eq!(tcp_ref.source_port, tcp_owned.source_port);
+        assert_eq!(tcp_ref.destination_port, tcp_owned.destination_port);
+        assert_eq!(tcp_ref.sequence_number, tcp_owned.sequence_number);
+        assert_eq!(
+            tcp_ref.acknowledgment_number,
+            tcp_owned.acknowledgment_number
+        );
+        assert_eq!(tcp_ref.options, tcp_owned.options.as_slice());
+        assert_eq!(tcp_ref.payload, tcp_owned.payload.as_slice());
+        assert_eq!(tcp_ref.payload.as_ptr(), tcp_bytes[24..].as_ptr());
+        assert!(TcpPacket::parse_ref(&tcp_bytes[..19]).is_err());
+
+        // 4) UDP borrowed parser matches owned parser and borrows zero-copy slice.
+        let udp_bytes = UdpPacket::create(IpAddr::V6(v6_a), IpAddr::V6(v6_b), 4000, 5000, b"udp!");
+        let udp_ref = UdpPacket::parse_ref(&udp_bytes).unwrap();
+        let udp_owned = UdpPacket::parse(&udp_bytes).unwrap();
+        assert_eq!(udp_ref.source_port, udp_owned.source_port);
+        assert_eq!(udp_ref.destination_port, udp_owned.destination_port);
+        assert_eq!(udp_ref.length, udp_owned.length);
+        assert_eq!(udp_ref.checksum, udp_owned.checksum);
+        assert_eq!(udp_ref.payload, udp_owned.payload.as_slice());
+        assert_eq!(udp_ref.payload.as_ptr(), udp_bytes[8..].as_ptr());
+        assert!(UdpPacket::parse_ref(&udp_bytes[..7]).is_err());
     }
 }
