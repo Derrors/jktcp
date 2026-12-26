@@ -103,6 +103,8 @@ pub mod handle;
 pub mod packets;
 pub mod stream;
 
+pub use handle::{AdapterClosedError, is_adapter_closed};
+
 #[cfg(test)]
 pub(crate) mod testutil;
 
