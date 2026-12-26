@@ -1887,24 +1887,59 @@ impl Adapter {
     // -----------------------------------------------------------------------
 
     /// Process every complete packet already sitting in the receive buffer,
-    /// without ever awaiting the transport.
+    /// without ever awaiting the transport and without heap-allocating IP or
+    /// TCP/UDP header/payload copies.
     ///
     /// Reads routinely deliver several segments at once; draining them in one
     /// go is what lets an in-order burst be answered with a single cumulative
     /// ACK (while out-of-order segments still queue immediate duplicate ACKs).
     fn process_buffered_packets(&mut self) -> Result<(), std::io::Error> {
-        loop {
-            let Some((protocol, payload)) = self.take_buffered_packet()? else {
-                return Ok(());
-            };
-            match protocol {
-                p if p == ProtocolNumber::Tcp as u8 => {
-                    self.process_tcp_packet_from_payload(&payload)?;
+        // Temporarily move the receive buffer out by swapping the Vec header
+        // (zero allocation, strictly synchronous with no `.await` points) so
+        // each parsed packet can borrow its payload directly from `buf` while
+        // mutably updating `self.states` / `self.outbox` / `self.udp_sockets`.
+        let buf = std::mem::take(&mut self.read_buf);
+        let res = (|| {
+            loop {
+                match Self::peek_buffered_packet(self.host_ip, &buf[self.head..self.tail]) {
+                    IpParseError::Ok {
+                        packet: (protocol, payload),
+                        bytes_consumed,
+                    } => {
+                        if let Some(pcap) = &self.pcap {
+                            crate::log_packet(pcap, &buf[self.head..self.head + bytes_consumed]);
+                        }
+                        self.head += bytes_consumed;
+                        if self.head == self.tail {
+                            // Buffer fully drained — reset to the front so the
+                            // common case never needs to compact at all.
+                            self.head = 0;
+                            self.tail = 0;
+                        }
+                        match protocol {
+                            p if p == ProtocolNumber::Tcp as u8 => {
+                                self.process_tcp_packet_from_payload(payload)?;
+                            }
+                            p if p == ProtocolNumber::Udp as u8 => {
+                                self.process_udp_packet(payload);
+                            }
+                            _ => {}
+                        }
+                    }
+                    IpParseError::NotEnough => return Ok(()),
+                    IpParseError::Invalid => {
+                        let kind = if matches!(self.host_ip, IpAddr::V4(_)) {
+                            "invalid IPv4 packet"
+                        } else {
+                            "invalid IPv6 packet"
+                        };
+                        return Err(std::io::Error::new(ErrorKind::InvalidData, kind));
+                    }
                 }
-                p if p == ProtocolNumber::Udp as u8 => self.process_udp_packet(&payload),
-                _ => {}
             }
-        }
+        })();
+        self.read_buf = buf;
+        res
     }
 
     /// Wait for at least one packet from the transport, then synchronously
@@ -1915,16 +1950,7 @@ impl Adapter {
     /// `write_buffer_flush` first — allowing outgoing data segments to
     /// piggyback the acknowledgement and batching everything into one flush.
     pub(crate) async fn process_incoming(&mut self) -> Result<(), std::io::Error> {
-        let (protocol, payload) = self.read_ip_packet().await?;
-        match protocol {
-            p if p == ProtocolNumber::Tcp as u8 => {
-                self.process_tcp_packet_from_payload(&payload)?;
-            }
-            p if p == ProtocolNumber::Udp as u8 => {
-                self.process_udp_packet(&payload);
-            }
-            _ => {}
-        }
+        self.fill_at_least_one_packet().await?;
         self.process_buffered_packets()
     }
 
@@ -1953,7 +1979,7 @@ impl Adapter {
     /// Parse an inbound UDP datagram and queue it if its destination port is
     /// bound
     fn process_udp_packet(&mut self, payload: &[u8]) {
-        let udp = match UdpPacket::parse(payload) {
+        let udp = match UdpPacket::parse_ref(payload) {
             Ok(u) => u,
             Err(_) => return,
         };
@@ -1977,7 +2003,7 @@ impl Adapter {
             queue.push_back(UdpDatagram {
                 source_port: udp.source_port,
                 destination_port: udp.destination_port,
-                data: udp.payload,
+                data: udp.payload.to_vec(),
             });
         }
     }
@@ -2083,7 +2109,7 @@ impl Adapter {
     /// ACK. Out-of-order and duplicate segments immediately queue a duplicate
     /// ACK (RFC 5681 §4.2) so the peer's 3-dup-ACK fast retransmit still fires.
     fn process_tcp_packet_from_payload(&mut self, payload: &[u8]) -> Result<(), std::io::Error> {
-        let res = TcpPacket::parse(payload)?;
+        let res = TcpPacket::parse_ref(payload)?;
         let mut owe_ack = false;
         let mut immediate_ack = false;
         let mut fast_retransmit = None;
@@ -2320,8 +2346,8 @@ impl Adapter {
                         if let Some(r) = handshake_rtt {
                             state.observe_rtt(r);
                         }
-                        state.peer_wscale = crate::packets::parse_window_scale(&res.options);
-                        state.peer_mss = crate::packets::parse_mss(&res.options);
+                        state.peer_wscale = crate::packets::parse_window_scale(res.options);
+                        state.peer_mss = crate::packets::parse_mss(res.options);
                         // RFC 7323 §2.2: the window field in SYN and SYN-ACK
                         // segments is never shifted; scaling applies starting
                         // with subsequent non-SYN segments.
@@ -2644,65 +2670,31 @@ impl Adapter {
         Ok(())
     }
 
-    /// Take one complete packet out of the receive buffer, if there is one.
-    ///
-    /// Never awaits, so it is safe to call in a loop to drain whatever a
-    /// single transport read delivered. `Ok(None)` means more bytes are
-    /// needed.
-    fn take_buffered_packet(&mut self) -> Result<Option<(u8, Vec<u8>)>, std::io::Error> {
-        let parsed = match self.host_ip {
-            IpAddr::V4(_) => Self::try_parse_v4(&self.read_buf[self.head..self.tail]),
-            IpAddr::V6(_) => {
-                match Ipv6Packet::parse(&self.read_buf[self.head..self.tail], &self.pcap) {
-                    IpParseError::Ok {
-                        packet,
-                        bytes_consumed,
-                    } => IpParseError::Ok {
-                        packet: (packet.next_header, packet.payload),
-                        bytes_consumed,
-                    },
-                    IpParseError::NotEnough => IpParseError::NotEnough,
-                    IpParseError::Invalid => IpParseError::Invalid,
-                }
-            }
-        };
-        match parsed {
-            IpParseError::Ok {
-                packet,
-                bytes_consumed,
-            } => {
-                if let Some(pcap) = &self.pcap
-                    && matches!(self.host_ip, IpAddr::V4(_))
-                {
-                    crate::log_packet(pcap, &self.read_buf[self.head..self.head + bytes_consumed]);
-                }
-
-                // Consuming a packet is just a cursor bump; no copying.
-                self.head += bytes_consumed;
-                if self.head == self.tail {
-                    // Buffer fully drained — reset to the front so the common
-                    // case never needs to compact at all.
-                    self.head = 0;
-                    self.tail = 0;
-                }
-                Ok(Some(packet))
-            }
-            IpParseError::NotEnough => Ok(None),
-            IpParseError::Invalid => {
-                let kind = if matches!(self.host_ip, IpAddr::V4(_)) {
-                    "invalid IPv4 packet"
-                } else {
-                    "invalid IPv6 packet"
-                };
-                Err(std::io::Error::new(ErrorKind::InvalidData, kind))
-            }
+    /// Inspect the leading bytes of `buf` for a complete IPv4/IPv6 packet,
+    /// borrowing its transport payload slice without copying.
+    fn peek_buffered_packet(host_ip: IpAddr, buf: &[u8]) -> IpParseError<(u8, &[u8])> {
+        match host_ip {
+            IpAddr::V4(_) => Ipv4Packet::parse_ref(buf),
+            IpAddr::V6(_) => Ipv6Packet::parse_ref(buf),
         }
     }
 
-    async fn read_ip_packet(&mut self) -> Result<(u8, Vec<u8>), std::io::Error> {
+    /// Read from the transport until `self.read_buf[self.head..self.tail]`
+    /// contains at least one complete IP packet (cancel-safe: never advances
+    /// `head` or takes `read_buf` across `.await`).
+    async fn fill_at_least_one_packet(&mut self) -> Result<(), std::io::Error> {
         loop {
-            if let Some(packet) = self.take_buffered_packet()? {
-                return Ok(packet);
+            match Self::peek_buffered_packet(self.host_ip, &self.read_buf[self.head..self.tail]) {
+                IpParseError::Ok { .. } => return Ok(()),
+                IpParseError::Invalid => {
+                    let kind = if matches!(self.host_ip, IpAddr::V4(_)) {
+                        "invalid IPv4 packet"
+                    } else {
+                        "invalid IPv6 packet"
+                    };
+                    return Err(std::io::Error::new(ErrorKind::InvalidData, kind));
+                }
+                IpParseError::NotEnough => {}
             }
 
             // Need more bytes. Make room at the tail, moving the partial packet
@@ -2732,33 +2724,6 @@ impl Adapter {
                 ));
             }
             self.tail += n;
-        }
-    }
-
-    /// Inspect the buffer for a complete IPv4 packet. Returns `(protocol,
-    /// payload)` and the number of bytes consumed.
-    fn try_parse_v4(buf: &[u8]) -> IpParseError<(u8, Vec<u8>)> {
-        if buf.len() < 20 {
-            return IpParseError::NotEnough;
-        }
-        if (buf[0] >> 4) != 4 {
-            return IpParseError::Invalid;
-        }
-        let ihl_bytes = ((buf[0] & 0x0F) as usize) * 4;
-        let total_length = u16::from_be_bytes([buf[2], buf[3]]) as usize;
-        if ihl_bytes < 20 || total_length < ihl_bytes {
-            return IpParseError::Invalid;
-        }
-        if buf.len() < total_length {
-            return IpParseError::NotEnough;
-        }
-        let packet = match Ipv4Packet::parse(&buf[..total_length]) {
-            Some(p) => p,
-            None => return IpParseError::Invalid,
-        };
-        IpParseError::Ok {
-            packet: (packet.protocol, packet.payload),
-            bytes_consumed: total_length,
         }
     }
 
@@ -6577,5 +6542,50 @@ mod tests {
             assert_eq!(seg1.payload.len(), 65_495);
             assert_eq!(seg2.payload.len(), 70_000 - 65_495);
         }
+    }
+
+    /// Borrowed-slice `process_buffered_packets` always restores `self.read_buf`
+    /// unconditionally even when a malformed IP or TCP packet triggers an error.
+    #[tokio::test]
+    async fn process_incoming_restores_read_buf_after_invalid_packet_error() {
+        let (adapter_end, test_end) = tokio::io::duplex(1 << 16);
+        let (mut test_rx, mut test_tx) = tokio::io::split(test_end);
+        let mut adapter = Adapter::try_new(
+            Box::new(TestTransport(adapter_end)),
+            IpAddr::V6(HOST_IP),
+            IpAddr::V6(PEER_IP),
+        )
+        .unwrap();
+        let hp = handshake(&mut adapter, &mut test_rx, &mut test_tx).await;
+
+        // Send one valid TCP segment followed immediately by a corrupt IPv6 version header in the same burst.
+        let good = peer_ipv6_pkt(
+            hp,
+            PEER_DATA_ISN,
+            adapter.states[&hp].seq,
+            TcpFlags {
+                psh: true,
+                ack: true,
+                ..Default::default()
+            },
+            b"before-bad",
+        );
+        let mut bad = vec![0u8; 40];
+        bad[0] = 4 << 4; // wrong IP version on IPv6 adapter
+        let mut burst = good;
+        burst.extend_from_slice(&bad);
+        test_tx.write_all(&burst).await.unwrap();
+
+        let err = adapter
+            .process_incoming()
+            .await
+            .expect_err("corrupt IP version must return InvalidData");
+        assert_eq!(err.kind(), ErrorKind::InvalidData);
+        assert_eq!(
+            adapter.read_buf.len(),
+            MAX_IP_PACKET,
+            "read_buf must be restored even after error inside process_buffered_packets"
+        );
+        assert_eq!(adapter.uncache(64, hp).unwrap(), b"before-bad");
     }
 }

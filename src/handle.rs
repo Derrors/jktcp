@@ -573,6 +573,7 @@ impl AdapterHandle {
                                     shutdown_done: false,
                                     shutdown_rx: None,
                                     read_buffer: Vec::new(),
+                                    read_cursor: 0,
                                     pending_writes: VecDeque::new(),
                                     pending_write_bytes: 0,
                                     max_pending_write_bytes: send_window
@@ -1003,6 +1004,10 @@ pub struct StreamHandle {
     shutdown_rx: Option<oneshot::Receiver<Result<(), std::io::Error>>>,
 
     read_buffer: Vec<u8>,
+    /// Next unread byte offset within `read_buffer` (`<= read_buffer.len()`).
+    /// Eliminates O(N) `Vec::drain(..n)` shifts on small `poll_read` calls;
+    /// reset to 0 and cleared as soon as the buffered chunk is consumed.
+    read_cursor: usize,
     pending_writes: VecDeque<(usize, oneshot::Receiver<Result<(), std::io::Error>>)>,
     pending_write_bytes: usize,
     max_pending_write_bytes: usize,
@@ -1054,11 +1059,20 @@ impl AsyncRead for StreamHandle {
         cx: &mut std::task::Context<'_>,
         buf: &mut tokio::io::ReadBuf<'_>,
     ) -> std::task::Poll<std::io::Result<()>> {
-        // 1) Serve from cache first.
-        if !self.read_buffer.is_empty() {
-            let n = buf.remaining().min(self.read_buffer.len());
-            buf.put_slice(&self.read_buffer[..n]);
-            self.read_buffer.drain(..n);
+        if buf.remaining() == 0 {
+            return Poll::Ready(Ok(()));
+        }
+
+        // 1) Serve from cached chunk in O(1) via cursor (no `Vec::drain` memmove).
+        if self.read_cursor < self.read_buffer.len() {
+            let avail = self.read_buffer.len() - self.read_cursor;
+            let n = buf.remaining().min(avail);
+            buf.put_slice(&self.read_buffer[self.read_cursor..self.read_cursor + n]);
+            self.read_cursor += n;
+            if self.read_cursor == self.read_buffer.len() {
+                self.read_buffer = Vec::new();
+                self.read_cursor = 0;
+            }
             return Poll::Ready(Ok(()));
         }
 
@@ -1071,7 +1085,7 @@ impl AsyncRead for StreamHandle {
             .recv_channel
             .lock()
             .expect("somehow the mutex was poisoned");
-        let mut extend_slice = Vec::new();
+        let mut pending_chunk: Option<(Vec<u8>, usize)> = None;
         let mut woke_driver = false;
         let mut saw_eof = false;
         let res = match lock.poll_recv(cx) {
@@ -1098,13 +1112,15 @@ impl AsyncRead for StreamHandle {
                 }
             }
 
-            // Got a chunk: copy what fits; cache the tail; wake the driver so
-            // any stalled `deliver()` / zero-window reopen runs immediately.
+            // Got a chunk: copy what fits; move the owned chunk directly into
+            // `read_buffer` at cursor `n` (zero extra allocation / tail copy);
+            // wake the driver so any stalled `deliver()` / zero-window reopen
+            // runs immediately.
             Poll::Ready(Some(StreamEvent::Data(data))) => {
                 let n = buf.remaining().min(data.len());
                 buf.put_slice(&data[..n]);
                 if n < data.len() {
-                    extend_slice = data[n..].to_vec();
+                    pending_chunk = Some((data, n));
                 }
                 woke_driver = true;
                 Poll::Ready(Ok(()))
@@ -1131,7 +1147,10 @@ impl AsyncRead for StreamHandle {
         if woke_driver {
             self.reader_wake.notify_one();
         }
-        self.read_buffer.extend(extend_slice);
+        if let Some((chunk, cursor)) = pending_chunk {
+            self.read_buffer = chunk;
+            self.read_cursor = cursor;
+        }
         res
     }
 }
@@ -3636,5 +3655,318 @@ mod tests {
 
         let _transport = peer.await.unwrap();
         handle.close().await.unwrap();
+    }
+
+    /// Cursor-based `StreamHandle::poll_read` edge cases:
+    /// - `buf.remaining() == 0` on empty buffer, mid-chunk, and post-EOF never
+    ///   corrupts cursor state or consumes channel events;
+    /// - 1-byte stepping across a full 16 KiB chunk drains cleanly, resets
+    ///   `read_cursor` / `read_buffer`, and surfaces trailing clean `Eof`;
+    /// - Multi-chunk mixed-size stepping across 32 KiB followed by abrupt
+    ///   transport drop surfaces `AdapterClosedError` (never false EOF);
+    /// - Exact-fit buffer read leaves `read_buffer` empty and `read_cursor == 0`.
+    #[tokio::test]
+    async fn stream_handle_read_cursor_edge_cases_zero_buf_byte_stepping_eof_and_adapter_closed() {
+        // Subcase 1: `buf.remaining() == 0` + 1-byte stepping across 16 KiB + clean EOF.
+        {
+            const LEN: usize = 16 * 1024;
+            let expected: Vec<u8> = (0..LEN).map(|i| ((i * 31 + 7) & 0xFF) as u8).collect();
+            let send_data = expected.clone();
+
+            let (adapter_end, test_end) = tokio::io::duplex(1 << 18);
+            let (mut dev_rx, mut dev_tx) = tokio::io::split(test_end);
+            let peer = tokio::spawn(async move {
+                let syn = read_pkt(&mut dev_rx).await;
+                let hp = syn.source_port;
+                let ack = syn.sequence_number.wrapping_add(1);
+                dev_tx
+                    .write_all(&peer_ipv6_pkt(
+                        hp,
+                        PEER_ISN,
+                        ack,
+                        TcpFlags {
+                            syn: true,
+                            ack: true,
+                            ..Default::default()
+                        },
+                        &[],
+                    ))
+                    .await
+                    .unwrap();
+                let _hs_ack = read_pkt(&mut dev_rx).await;
+
+                // Send 16 KiB in 1024-byte segments followed by peer FIN.
+                let mut seq = PEER_DATA_ISN;
+                for chunk in send_data.chunks(1024) {
+                    dev_tx
+                        .write_all(&peer_ipv6_pkt(
+                            hp,
+                            seq,
+                            ack,
+                            TcpFlags {
+                                psh: true,
+                                ack: true,
+                                ..Default::default()
+                            },
+                            chunk,
+                        ))
+                        .await
+                        .unwrap();
+                    seq = seq.wrapping_add(chunk.len() as u32);
+                }
+                dev_tx
+                    .write_all(&peer_ipv6_pkt(
+                        hp,
+                        seq,
+                        ack,
+                        TcpFlags {
+                            fin: true,
+                            ack: true,
+                            ..Default::default()
+                        },
+                        &[],
+                    ))
+                    .await
+                    .unwrap();
+                (dev_rx, dev_tx)
+            });
+
+            let adapter = Adapter::try_new(
+                Box::new(TestTransport(adapter_end)),
+                IpAddr::V6(HOST_IP),
+                IpAddr::V6(PEER_IP),
+            )
+            .unwrap();
+            let mut handle = adapter.to_async_handle();
+            let mut stream = handle.connect(PEER_PORT).await.unwrap();
+
+            // Direct `poll_read` with `buf.remaining() == 0` on an idle stream must
+            // return `Poll::Ready(Ok(()))` immediately (never `Poll::Pending`, never
+            // consuming channel events or setting `eof`).
+            {
+                let (a_idle, t_idle) = tokio::io::duplex(4096);
+                spawn_fake_device(t_idle, vec![PEER_PORT]);
+                let mut idle_h = Adapter::try_new(
+                    Box::new(TestTransport(a_idle)),
+                    IpAddr::V6(HOST_IP),
+                    IpAddr::V6(PEER_IP),
+                )
+                .unwrap()
+                .to_async_handle();
+                let mut idle_s = idle_h.connect(PEER_PORT).await.unwrap();
+                let waker = futures::task::noop_waker();
+                let mut cx = std::task::Context::from_waker(&waker);
+                let mut empty = [];
+                let mut rb = tokio::io::ReadBuf::new(&mut empty);
+                assert!(matches!(
+                    Pin::new(&mut idle_s).poll_read(&mut cx, &mut rb),
+                    Poll::Ready(Ok(()))
+                ));
+                assert!(!idle_s.eof);
+                assert!(idle_s.read_buffer.is_empty());
+                idle_h.close().await.unwrap();
+            }
+
+            // Zero-length read before pulling any chunk returns Ok(0) without setting `eof`.
+            assert_eq!(stream.read(&mut []).await.unwrap(), 0);
+            assert!(!stream.eof);
+
+            // Step through all 16 KiB one byte at a time, interleaving zero-length reads.
+            let mut got = Vec::with_capacity(LEN);
+            let mut one = [0u8; 1];
+            for i in 0..LEN {
+                if i == 1 || i == LEN / 2 || i == LEN - 1 {
+                    let prev_cursor = stream.read_cursor;
+                    assert_eq!(stream.read(&mut []).await.unwrap(), 0);
+                    assert_eq!(
+                        stream.read_cursor, prev_cursor,
+                        "zero-len read must not advance read_cursor"
+                    );
+                }
+                let n = stream.read(&mut one).await.unwrap();
+                assert_eq!(n, 1, "unexpected EOF at byte {i}");
+                got.push(one[0]);
+            }
+            assert_eq!(got, expected);
+            assert_eq!(
+                stream.read_cursor, 0,
+                "read_cursor must reset to 0 once cached chunk is exhausted"
+            );
+            assert!(
+                stream.read_buffer.is_empty(),
+                "read_buffer must be cleared once cached chunk is exhausted"
+            );
+
+            // Trailing clean EOF is observed after draining all 16 KiB.
+            let mut tail = [0u8; 16];
+            assert_eq!(stream.read(&mut tail).await.unwrap(), 0);
+            assert!(stream.eof);
+            assert_eq!(stream.read(&mut tail).await.unwrap(), 0);
+            assert_eq!(stream.read(&mut []).await.unwrap(), 0);
+
+            let _transport = peer.await.unwrap();
+            handle.close().await.unwrap();
+        }
+
+        // Subcase 2: 32 KiB mixed-size stepping followed by abrupt transport drop -> AdapterClosedError.
+        {
+            const LEN: usize = 32 * 1024;
+            let expected: Vec<u8> = (0..LEN).map(|i| ((i * 17 + 3) & 0xFF) as u8).collect();
+            let send_data = expected.clone();
+
+            let (adapter_end, test_end) = tokio::io::duplex(1 << 18);
+            let (mut dev_rx, mut dev_tx) = tokio::io::split(test_end);
+            let peer = tokio::spawn(async move {
+                let syn = read_pkt(&mut dev_rx).await;
+                let hp = syn.source_port;
+                let ack = syn.sequence_number.wrapping_add(1);
+                dev_tx
+                    .write_all(&peer_ipv6_pkt(
+                        hp,
+                        PEER_ISN,
+                        ack,
+                        TcpFlags {
+                            syn: true,
+                            ack: true,
+                            ..Default::default()
+                        },
+                        &[],
+                    ))
+                    .await
+                    .unwrap();
+                let _hs_ack = read_pkt(&mut dev_rx).await;
+
+                let mut seq = PEER_DATA_ISN;
+                for chunk in send_data.chunks(2048) {
+                    dev_tx
+                        .write_all(&peer_ipv6_pkt(
+                            hp,
+                            seq,
+                            ack,
+                            TcpFlags {
+                                psh: true,
+                                ack: true,
+                                ..Default::default()
+                            },
+                            chunk,
+                        ))
+                        .await
+                        .unwrap();
+                    seq = seq.wrapping_add(chunk.len() as u32);
+                }
+                // Wait until client ACKs all 32 KiB before dropping the transport abruptly.
+                loop {
+                    let pkt = read_pkt(&mut dev_rx).await;
+                    if pkt.acknowledgment_number == seq {
+                        break;
+                    }
+                }
+                // Drop transport without sending peer FIN.
+                drop(dev_tx);
+                drop(dev_rx);
+            });
+
+            let adapter = Adapter::try_new(
+                Box::new(TestTransport(adapter_end)),
+                IpAddr::V6(HOST_IP),
+                IpAddr::V6(PEER_IP),
+            )
+            .unwrap();
+            let mut handle = adapter.to_async_handle();
+            let mut stream = handle.connect(PEER_PORT).await.unwrap();
+            peer.await.unwrap();
+
+            let steps = [1usize, 3, 17, 1023, 7, 255];
+            let mut got = Vec::with_capacity(LEN);
+            let mut step_idx = 0usize;
+            while got.len() < LEN {
+                assert_eq!(stream.read(&mut []).await.unwrap(), 0);
+                let sz = steps[step_idx % steps.len()].min(LEN - got.len());
+                step_idx += 1;
+                let mut tmp = vec![0u8; sz];
+                let n = stream.read(&mut tmp).await.unwrap();
+                assert!(n > 0);
+                got.extend_from_slice(&tmp[..n]);
+            }
+            assert_eq!(got, expected);
+            assert_eq!(stream.read_cursor, 0);
+            assert!(stream.read_buffer.is_empty());
+
+            let mut after = [0u8; 16];
+            let err = stream.read(&mut after).await.expect_err(
+                "abrupt transport drop after cursor drain must fail with AdapterClosedError",
+            );
+            assert!(
+                is_adapter_closed(&err),
+                "expected AdapterClosedError after draining cached bytes, got {err:?}"
+            );
+        }
+
+        // Subcase 3: exact-fit read leaves `read_buffer` empty and `read_cursor == 0`.
+        {
+            const LEN: usize = 4096;
+            let expected: Vec<u8> = (0..LEN).map(|i| (i & 0xFF) as u8).collect();
+            let send_data = expected.clone();
+
+            let (adapter_end, test_end) = tokio::io::duplex(1 << 16);
+            let (mut dev_rx, mut dev_tx) = tokio::io::split(test_end);
+            let peer = tokio::spawn(async move {
+                let syn = read_pkt(&mut dev_rx).await;
+                let hp = syn.source_port;
+                let ack = syn.sequence_number.wrapping_add(1);
+                dev_tx
+                    .write_all(&peer_ipv6_pkt(
+                        hp,
+                        PEER_ISN,
+                        ack,
+                        TcpFlags {
+                            syn: true,
+                            ack: true,
+                            ..Default::default()
+                        },
+                        &[],
+                    ))
+                    .await
+                    .unwrap();
+                let _hs_ack = read_pkt(&mut dev_rx).await;
+
+                dev_tx
+                    .write_all(&peer_ipv6_pkt(
+                        hp,
+                        PEER_DATA_ISN,
+                        ack,
+                        TcpFlags {
+                            psh: true,
+                            fin: true,
+                            ack: true,
+                            ..Default::default()
+                        },
+                        &send_data,
+                    ))
+                    .await
+                    .unwrap();
+                (dev_rx, dev_tx)
+            });
+
+            let adapter = Adapter::try_new(
+                Box::new(TestTransport(adapter_end)),
+                IpAddr::V6(HOST_IP),
+                IpAddr::V6(PEER_IP),
+            )
+            .unwrap();
+            let mut handle = adapter.to_async_handle();
+            let mut stream = handle.connect(PEER_PORT).await.unwrap();
+
+            let mut buf = vec![0u8; LEN];
+            let n = stream.read(&mut buf).await.unwrap();
+            assert_eq!(n, LEN);
+            assert_eq!(buf, expected);
+            assert_eq!(stream.read_cursor, 0);
+            assert!(stream.read_buffer.is_empty());
+            assert_eq!(stream.read(&mut buf).await.unwrap(), 0);
+
+            let _transport = peer.await.unwrap();
+            handle.close().await.unwrap();
+        }
     }
 }
