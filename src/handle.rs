@@ -3519,4 +3519,122 @@ mod tests {
         let _transport = peer.await.unwrap();
         handle.close().await.unwrap();
     }
+
+    /// `write_all(non_empty) -> shutdown().await -> drop(stream)` while the
+    /// written data is still unacknowledged must NOT bypass `FinWait1`/`FinWait2`:
+    /// after the peer ACKs the data, the emitted FIN is retransmitted if lost
+    /// and the peer's late FIN is still ACKed.
+    #[tokio::test]
+    async fn stream_handle_write_all_shutdown_drop_with_unacked_data_completes_fin_wait_1() {
+        let (adapter_end, test_end) = tokio::io::duplex(1 << 18);
+        let (mut dev_rx, mut dev_tx) = tokio::io::split(test_end);
+        let (dropped_tx, dropped_rx) = oneshot::channel::<()>();
+
+        let peer = tokio::spawn(async move {
+            let syn = read_pkt(&mut dev_rx).await;
+            assert!(syn.flags.syn);
+            let hp = syn.source_port;
+            let isn_ack = syn.sequence_number.wrapping_add(1);
+            dev_tx
+                .write_all(&peer_ipv6_pkt(
+                    hp,
+                    PEER_ISN,
+                    isn_ack,
+                    TcpFlags {
+                        syn: true,
+                        ack: true,
+                        ..Default::default()
+                    },
+                    &[],
+                ))
+                .await
+                .unwrap();
+            let _hs_ack = read_pkt(&mut dev_rx).await;
+
+            // Receive request payload WITHOUT ACKing it yet while client runs `shutdown().await` + `drop(stream)`.
+            let psh = read_pkt(&mut dev_rx).await;
+            assert_eq!(psh.payload, b"request-payload");
+            let data_end = psh.sequence_number.wrapping_add(psh.payload.len() as u32);
+
+            // Wait until client has finished `shutdown().await` and dropped `stream`, and give the
+            // driver a beat to process `HandleMessage::Close` while `b"request-payload"` is unacked.
+            let _ = dropped_rx.await;
+            tokio::time::sleep(Duration::from_millis(25)).await;
+
+            // Now ACK the request payload: driver drains into `FinWait1` and sends FIN.
+            dev_tx
+                .write_all(&peer_ipv6_pkt(
+                    hp,
+                    PEER_DATA_ISN,
+                    data_end,
+                    TcpFlags {
+                        ack: true,
+                        ..Default::default()
+                    },
+                    &[],
+                ))
+                .await
+                .unwrap();
+
+            // Read initial FIN (may arrive after a data retransmit if RTO ticked first).
+            let fin1 = loop {
+                let pkt = tokio::time::timeout(Duration::from_secs(2), read_pkt(&mut dev_rx))
+                    .await
+                    .expect("FIN must arrive after data is ACKed");
+                if pkt.flags.fin {
+                    break pkt;
+                }
+            };
+            assert_eq!(fin1.sequence_number, data_end);
+
+            // Drop the first FIN (don't ACK it): client must retransmit FIN!
+            let fin_retx = tokio::time::timeout(Duration::from_secs(2), read_pkt(&mut dev_rx))
+                .await
+                .expect("write_all+shutdown+drop stream must retransmit lost FIN in FinWait1");
+            assert!(fin_retx.flags.fin);
+            assert_eq!(fin_retx.sequence_number, data_end);
+
+            // ACK our FIN and send peer FIN; client must ACK peer FIN cleanly.
+            dev_tx
+                .write_all(&peer_ipv6_pkt(
+                    hp,
+                    PEER_DATA_ISN,
+                    data_end.wrapping_add(1),
+                    TcpFlags {
+                        fin: true,
+                        ack: true,
+                        ..Default::default()
+                    },
+                    &[],
+                ))
+                .await
+                .unwrap();
+            let ack_peer_fin = tokio::time::timeout(Duration::from_secs(2), read_pkt(&mut dev_rx))
+                .await
+                .expect("write_all+shutdown+drop stream must still ACK peer FIN");
+            assert!(ack_peer_fin.flags.ack && !ack_peer_fin.flags.fin);
+            assert_eq!(
+                ack_peer_fin.acknowledgment_number,
+                PEER_DATA_ISN.wrapping_add(1)
+            );
+            (dev_rx, dev_tx)
+        });
+
+        let adapter = Adapter::try_new(
+            Box::new(TestTransport(adapter_end)),
+            IpAddr::V6(HOST_IP),
+            IpAddr::V6(PEER_IP),
+        )
+        .unwrap();
+        let mut handle = adapter.to_async_handle();
+
+        let mut s = handle.connect(PEER_PORT).await.unwrap();
+        s.write_all(b"request-payload").await.unwrap();
+        s.shutdown().await.unwrap();
+        drop(s);
+        let _ = dropped_tx.send(());
+
+        let _transport = peer.await.unwrap();
+        handle.close().await.unwrap();
+    }
 }

@@ -571,13 +571,25 @@ impl Adapter {
         Ok(())
     }
 
+    /// Maximum TCP data payload encodable in a single packet for this adapter's
+    /// IP address family (`65535 - 20 (IPv4) - 20 (TCP) = 65495` for IPv4;
+    /// `65535 - 20 (TCP) = 65515` for IPv6).
+    fn max_tcp_payload(&self) -> usize {
+        if self.host_ip.is_ipv4() {
+            (u16::MAX as usize) - 20 - 20
+        } else {
+            (u16::MAX as usize) - 20
+        }
+    }
+
     /// Set the Maximum Segment Size (MSS) for outbound TCP segments.
     ///
     /// This should be `MTU - 40 (IPv6 header) - 20 (TCP header)` for the
     /// tunnel you are using. Defaults to 1220 (based on IPv6 min MTU 1280).
-    /// Clamped to at least 1 byte so segmentation can never stall.
+    /// Clamped to `[1, max_tcp_payload]` for the adapter's IP address family so
+    /// segmentation can never stall or exceed the 16-bit IP/TCP length limit.
     pub fn set_mss(&mut self, mss: usize) -> &mut Self {
-        self.mss = mss.max(1);
+        self.mss = mss.clamp(1, self.max_tcp_payload());
         self
     }
 
@@ -1045,11 +1057,16 @@ impl Adapter {
         state.read_buffer.clear();
 
         if state.write_buffer.is_empty() && state.unacked.is_empty() {
-            self.queue_fin(host_port)
+            if state.shutdown_write {
+                self.queue_half_close_fin(host_port)
+            } else {
+                self.queue_fin(host_port)
+            }
         } else {
             // Deferred: `write_buffer_flush` sends the FIN once both
-            // `write_buffer` AND `unacked` are empty (or reaps the state once
-            // `close_timeout` elapses).
+            // `write_buffer` AND `unacked` are empty (entering `FinWait1` if
+            // `shutdown_write` was requested, or reaping once `close_timeout`
+            // elapses).
             Ok(())
         }
     }
@@ -1480,11 +1497,12 @@ impl Adapter {
                     let remaining = cap - state.bytes_in_flight;
                     // Never send a segment larger than the peer said it can
                     // take (ignoring bogus MSS=0), nor larger than our own
-                    // transport allows.
+                    // transport or IP address family allows.
                     let mss = match state.peer_mss {
                         Some(peer) if peer > 0 => self.mss.min(peer as usize),
                         _ => self.mss,
-                    };
+                    }
+                    .clamp(1, self.max_tcp_payload());
                     let n = state.write_buffer.len().min(mss).min(remaining);
                     if n == 0 {
                         continue;
@@ -1528,12 +1546,16 @@ impl Adapter {
 
         // Connections whose close was waiting on the send buffer and in-flight
         // segments can now finish: the FIN follows the last acknowledged byte,
-        // queued synchronously so it shares the single flush below.
+        // queued synchronously so it shares the single flush below. Streams
+        // that requested a write-half close (`shutdown_write`) transition via
+        // `half_closing` below so they enter `FinWait1` and retain FIN
+        // retransmission and peer-FIN ACK handling.
         let finishing: Vec<u16> = self
             .states
             .iter()
             .filter(|(_, s)| {
                 s.closing
+                    && !s.shutdown_write
                     && s.status == ConnectionStatus::Connected
                     && s.write_buffer.is_empty()
                     && s.unacked.is_empty()
@@ -1546,13 +1568,13 @@ impl Adapter {
 
         // Half-closed (`poll_shutdown`) streams whose pending writes and
         // unacked segments have finished draining now transmit their FIN and
-        // enter `FinWait1` while keeping the read half open.
+        // enter `FinWait1` (preserving `closing` / `closing_since` if
+        // `begin_close` has also already been called).
         let half_closing: Vec<u16> = self
             .states
             .iter()
             .filter(|(_, s)| {
                 s.shutdown_write
-                    && !s.closing
                     && s.status == ConnectionStatus::Connected
                     && s.write_buffer.is_empty()
                     && s.unacked.is_empty()
@@ -2003,6 +2025,20 @@ impl Adapter {
         data: &[u8],
     ) -> Result<Vec<u8>, std::io::Error> {
         self.validate_ip_family()?;
+        let max_payload = if self.host_ip.is_ipv4() {
+            crate::packets::MAX_IPV4_UDP_PAYLOAD
+        } else {
+            crate::packets::MAX_UDP_PAYLOAD
+        };
+        if data.len() > max_payload {
+            return Err(std::io::Error::new(
+                ErrorKind::InvalidInput,
+                format!(
+                    "UDP payload length {} exceeds maximum {max_payload}",
+                    data.len()
+                ),
+            ));
+        }
         let udp = UdpPacket::try_create(
             self.host_ip,
             self.peer_ip,
@@ -2468,7 +2504,7 @@ impl Adapter {
         // our MSS so it does not fall back to the 536-byte default.
         let mut options = Vec::with_capacity(8);
         options.extend_from_slice(&crate::packets::mss_option(
-            self.mss.min(u16::MAX as usize) as u16
+            self.mss.min(self.max_tcp_payload()) as u16,
         ));
         options.extend_from_slice(&crate::packets::window_scale_option(OUR_WSCALE));
         // Options must be padded to a 4-byte boundary.
@@ -6169,6 +6205,377 @@ mod tests {
                 .expect("FinWait2 with peer_fin + pending_ack must flush owed ACK on begin_close");
             assert!(ack.flags.ack && !ack.flags.fin);
             assert_eq!(ack.acknowledgment_number, PEER_DATA_ISN.wrapping_add(1));
+        }
+    }
+
+    /// `next_deadline()` must include `closing_since + close_timeout` for a
+    /// closing `FinWait1` stream so when `close_timeout < rto` the driver wakes
+    /// and reaps the stream on `close_timeout` rather than waiting for RTO.
+    #[tokio::test]
+    async fn begin_close_in_fin_wait_1_schedules_and_reaps_at_close_timeout_before_rto() {
+        tokio::time::pause();
+
+        let (adapter_end, test_end) = tokio::io::duplex(1 << 18);
+        let (mut test_rx, mut test_tx) = tokio::io::split(test_end);
+        let mut adapter = Adapter::new(
+            Box::new(TestTransport(adapter_end)),
+            IpAddr::V6(HOST_IP),
+            IpAddr::V6(PEER_IP),
+        );
+        adapter.set_close_timeout(Duration::from_millis(100));
+        let hp = handshake(&mut adapter, &mut test_rx, &mut test_tx).await;
+
+        adapter.begin_shutdown_write(hp).unwrap();
+        adapter.write_buffer_flush().await.unwrap();
+        let fin = read_pkt(&mut test_rx).await;
+        assert!(fin.flags.fin);
+        assert_eq!(adapter.states[&hp].status, ConnectionStatus::FinWait1);
+        assert!(adapter.states[&hp].rto >= Duration::from_millis(200));
+
+        adapter.begin_close(hp).unwrap();
+        let deadline = adapter
+            .next_deadline()
+            .expect("closing FinWait1 must report a deadline");
+        let until_deadline = deadline.saturating_duration_since(Instant::now());
+        assert!(
+            until_deadline <= Duration::from_millis(100),
+            "closing FinWait1 deadline ({until_deadline:?}) must honor close_timeout (100ms) < RTO"
+        );
+
+        tokio::time::advance(Duration::from_millis(101)).await;
+        adapter.write_buffer_flush().await.unwrap();
+        assert!(
+            !adapter.states.contains_key(&hp),
+            "closing FinWait1 must be reaped as soon as close_timeout elapses"
+        );
+    }
+
+    /// Calling `begin_shutdown_write` followed by `begin_close` while data is
+    /// still unacked (so status is still `Connected` with `shutdown_write = true`)
+    /// must transition into `FinWait1` once the data is ACKed instead of
+    /// dropping state via `queue_fin`.
+    #[tokio::test]
+    async fn begin_close_after_shutdown_write_with_unacked_data_enters_fin_wait_1() {
+        tokio::time::pause();
+
+        let (adapter_end, test_end) = tokio::io::duplex(1 << 18);
+        let (mut test_rx, mut test_tx) = tokio::io::split(test_end);
+        let mut adapter = Adapter::new(
+            Box::new(TestTransport(adapter_end)),
+            IpAddr::V6(HOST_IP),
+            IpAddr::V6(PEER_IP),
+        );
+        let hp = handshake(&mut adapter, &mut test_rx, &mut test_tx).await;
+
+        // Send data without peer ACK yet -> `unacked` is non-empty.
+        adapter.queue_send(b"request", hp).unwrap();
+        adapter.write_buffer_flush().await.unwrap();
+        let psh = read_pkt(&mut test_rx).await;
+        assert_eq!(psh.payload, b"request");
+        let data_end = psh.sequence_number.wrapping_add(psh.payload.len() as u32);
+
+        // `shutdown().await` followed immediately by `drop(stream)` while `b"request"` is unacked.
+        adapter.begin_shutdown_write(hp).unwrap();
+        assert_eq!(adapter.states[&hp].status, ConnectionStatus::Connected);
+        assert!(adapter.states[&hp].shutdown_write);
+
+        adapter.begin_close(hp).unwrap();
+        assert!(adapter.states.contains_key(&hp));
+        assert!(adapter.states[&hp].closing);
+        assert!(adapter.states[&hp].shutdown_write);
+
+        // Peer ACKs `b"request"` -> `write_buffer_flush` must emit FIN and enter `FinWait1` (NOT remove state!).
+        test_tx
+            .write_all(&peer_ipv6_pkt(
+                hp,
+                PEER_DATA_ISN,
+                data_end,
+                TcpFlags {
+                    ack: true,
+                    ..Default::default()
+                },
+                &[],
+            ))
+            .await
+            .unwrap();
+        adapter.process_incoming().await.unwrap();
+        adapter.write_buffer_flush().await.unwrap();
+        let fin1 = tokio::time::timeout(Duration::from_millis(50), read_pkt(&mut test_rx))
+            .await
+            .expect("FIN must be sent once unacked data is ACKed");
+        assert!(fin1.flags.fin && fin1.flags.ack);
+        assert_eq!(fin1.sequence_number, data_end);
+        assert!(
+            adapter.states.contains_key(&hp),
+            "shutdown_write + closing stream must enter FinWait1 rather than dropping state"
+        );
+        assert_eq!(adapter.states[&hp].status, ConnectionStatus::FinWait1);
+        assert!(adapter.states[&hp].closing);
+
+        // Simulate lost FIN: RTO expires and FIN must be retransmitted.
+        let rto = adapter.states[&hp].rto;
+        tokio::time::advance(rto + Duration::from_millis(1)).await;
+        adapter.write_buffer_flush().await.unwrap();
+        let fin_retx = tokio::time::timeout(Duration::from_millis(50), read_pkt(&mut test_rx))
+            .await
+            .expect("lost FIN after data drain must retransmit");
+        assert!(fin_retx.flags.fin);
+        assert_eq!(fin_retx.sequence_number, data_end);
+
+        // Peer ACKs FIN and sends peer FIN -> client ACKs peer FIN and reaps state cleanly.
+        test_tx
+            .write_all(&peer_ipv6_pkt(
+                hp,
+                PEER_DATA_ISN,
+                data_end.wrapping_add(1),
+                TcpFlags {
+                    fin: true,
+                    ack: true,
+                    ..Default::default()
+                },
+                &[],
+            ))
+            .await
+            .unwrap();
+        adapter.process_incoming().await.unwrap();
+        adapter.write_buffer_flush().await.unwrap();
+        let final_ack = tokio::time::timeout(Duration::from_millis(50), read_pkt(&mut test_rx))
+            .await
+            .expect("peer FIN must be ACKed");
+        assert!(final_ack.flags.ack && !final_ack.flags.fin);
+        assert_eq!(
+            final_ack.acknowledgment_number,
+            PEER_DATA_ISN.wrapping_add(1)
+        );
+        assert!(!adapter.states.contains_key(&hp));
+
+        // Subcase B: data ACK arrives right before `begin_close` (before `write_buffer_flush`
+        // runs `half_closing`), so `begin_close` itself sees empty buffers with `shutdown_write == true`
+        // and must also enter `FinWait1` via `queue_half_close_fin` rather than dropping via `queue_fin`.
+        {
+            let (adapter_end, test_end) = tokio::io::duplex(1 << 18);
+            let (mut test_rx, mut test_tx) = tokio::io::split(test_end);
+            let mut adapter = Adapter::new(
+                Box::new(TestTransport(adapter_end)),
+                IpAddr::V6(HOST_IP),
+                IpAddr::V6(PEER_IP),
+            );
+            let hp = handshake(&mut adapter, &mut test_rx, &mut test_tx).await;
+            adapter.queue_send(b"req2", hp).unwrap();
+            adapter.write_buffer_flush().await.unwrap();
+            let psh = read_pkt(&mut test_rx).await;
+            let data_end = psh.sequence_number.wrapping_add(psh.payload.len() as u32);
+
+            adapter.begin_shutdown_write(hp).unwrap();
+            assert_eq!(adapter.states[&hp].status, ConnectionStatus::Connected);
+
+            // Peer ACKs `b"req2"` before `begin_close` runs, without calling `write_buffer_flush` yet.
+            test_tx
+                .write_all(&peer_ipv6_pkt(
+                    hp,
+                    PEER_DATA_ISN,
+                    data_end,
+                    TcpFlags {
+                        ack: true,
+                        ..Default::default()
+                    },
+                    &[],
+                ))
+                .await
+                .unwrap();
+            adapter.process_incoming().await.unwrap();
+            assert!(adapter.states[&hp].unacked.is_empty());
+
+            adapter.begin_close(hp).unwrap();
+            assert!(
+                adapter.states.contains_key(&hp),
+                "begin_close with shutdown_write and drained buffers must enter FinWait1"
+            );
+            assert_eq!(adapter.states[&hp].status, ConnectionStatus::FinWait1);
+            assert!(adapter.states[&hp].closing);
+            adapter.flush_outbox().await.unwrap();
+            let fin = tokio::time::timeout(Duration::from_millis(50), read_pkt(&mut test_rx))
+                .await
+                .expect("FIN must be queued by begin_close");
+            assert!(fin.flags.fin && fin.flags.ack);
+        }
+    }
+
+    /// `set_mss(usize::MAX)` must clamp to the IP-family TCP payload ceiling
+    /// (`65495` for IPv4, `65515` for IPv6) so large writes segment cleanly
+    /// without producing `InvalidInput` or tearing down the connection.
+    #[tokio::test]
+    async fn set_mss_clamps_to_ip_family_tcp_payload_ceiling_and_segments_large_writes() {
+        // 1) IPv6: ceiling is 65535 - 20 = 65515 bytes.
+        {
+            let (adapter_end, test_end) = tokio::io::duplex(1 << 20);
+            let (mut test_rx, mut test_tx) = tokio::io::split(test_end);
+            let mut adapter = Adapter::try_new(
+                Box::new(TestTransport(adapter_end)),
+                IpAddr::V6(HOST_IP),
+                IpAddr::V6(PEER_IP),
+            )
+            .unwrap();
+            adapter.set_mss(usize::MAX);
+            assert_eq!(adapter.mss, 65_515);
+            adapter.set_send_window(256 * 1024);
+
+            let hp = adapter.begin_connect(PEER_PORT).unwrap();
+            adapter.write_buffer_flush().await.unwrap();
+            let syn = read_pkt(&mut test_rx).await;
+            assert_eq!(crate::packets::parse_mss(&syn.options), Some(65_515));
+
+            // Reply with SYN-ACK advertising large window (with wscale 4) and no MSS clamp.
+            let wscale_opt = crate::packets::window_scale_option(4);
+            let tcp = TcpPacket::create(
+                IpAddr::V6(PEER_IP),
+                IpAddr::V6(HOST_IP),
+                PEER_PORT,
+                hp,
+                PEER_ISN,
+                syn.sequence_number.wrapping_add(1),
+                TcpFlags {
+                    syn: true,
+                    ack: true,
+                    ..Default::default()
+                },
+                u16::MAX,
+                &wscale_opt,
+                &[],
+            );
+            let ip =
+                crate::packets::Ipv6Packet::create(PEER_IP, HOST_IP, ProtocolNumber::Tcp, 64, &tcp);
+            test_tx.write_all(&ip).await.unwrap();
+            adapter.process_incoming().await.unwrap();
+            let _ = adapter.poll_connects();
+            adapter.write_buffer_flush().await.unwrap();
+            let _hs_ack = read_pkt(&mut test_rx).await;
+
+            // Open peer window with a scaled ACK (65535 << 4 = ~1 MiB).
+            test_tx
+                .write_all(&peer_ipv6_pkt(
+                    hp,
+                    PEER_DATA_ISN,
+                    syn.sequence_number.wrapping_add(1),
+                    TcpFlags {
+                        ack: true,
+                        ..Default::default()
+                    },
+                    &[],
+                ))
+                .await
+                .unwrap();
+            adapter.process_incoming().await.unwrap();
+
+            let payload = vec![0x55u8; 70_000];
+            adapter.queue_send(&payload, hp).unwrap();
+            adapter
+                .write_buffer_flush()
+                .await
+                .expect("oversized set_mss on IPv6 must clamp rather than fail");
+
+            let seg1 = read_pkt(&mut test_rx).await;
+            let seg2 = read_pkt(&mut test_rx).await;
+            assert_eq!(seg1.payload.len(), 65_515);
+            assert_eq!(seg2.payload.len(), 70_000 - 65_515);
+        }
+
+        // 2) IPv4: ceiling is 65535 - 20 (IPv4) - 20 (TCP) = 65495 bytes.
+        {
+            let host_v4 = std::net::Ipv4Addr::new(10, 0, 0, 1);
+            let peer_v4 = std::net::Ipv4Addr::new(10, 0, 0, 2);
+            let (adapter_end, test_end) = tokio::io::duplex(1 << 20);
+            let (mut test_rx, mut test_tx) = tokio::io::split(test_end);
+            let mut adapter = Adapter::try_new(
+                Box::new(TestTransport(adapter_end)),
+                IpAddr::V4(host_v4),
+                IpAddr::V4(peer_v4),
+            )
+            .unwrap();
+            adapter.set_mss(usize::MAX);
+            assert_eq!(adapter.mss, 65_495);
+            adapter.set_send_window(256 * 1024);
+
+            async fn read_v4_tcp(rx: &mut (impl AsyncReadExt + Unpin)) -> TcpPacket {
+                let mut hdr = [0u8; 20];
+                rx.read_exact(&mut hdr).await.unwrap();
+                let total_len = u16::from_be_bytes([hdr[2], hdr[3]]) as usize;
+                let mut body = vec![0u8; total_len - 20];
+                rx.read_exact(&mut body).await.unwrap();
+                TcpPacket::parse(&body).unwrap()
+            }
+
+            let hp = adapter.begin_connect(PEER_PORT).unwrap();
+            adapter.write_buffer_flush().await.unwrap();
+            let syn = read_v4_tcp(&mut test_rx).await;
+            assert_eq!(crate::packets::parse_mss(&syn.options), Some(65_495));
+
+            let wscale_opt = crate::packets::window_scale_option(4);
+            let syn_ack = TcpPacket::create(
+                IpAddr::V4(peer_v4),
+                IpAddr::V4(host_v4),
+                PEER_PORT,
+                hp,
+                PEER_ISN,
+                syn.sequence_number.wrapping_add(1),
+                TcpFlags {
+                    syn: true,
+                    ack: true,
+                    ..Default::default()
+                },
+                u16::MAX,
+                &wscale_opt,
+                &[],
+            );
+            let ip = crate::packets::Ipv4Packet::create(
+                peer_v4,
+                host_v4,
+                ProtocolNumber::Tcp,
+                64,
+                &syn_ack,
+            );
+            test_tx.write_all(&ip).await.unwrap();
+            adapter.process_incoming().await.unwrap();
+            let _ = adapter.poll_connects();
+            adapter.write_buffer_flush().await.unwrap();
+            let _hs_ack = read_v4_tcp(&mut test_rx).await;
+
+            let open_win = TcpPacket::create(
+                IpAddr::V4(peer_v4),
+                IpAddr::V4(host_v4),
+                PEER_PORT,
+                hp,
+                PEER_DATA_ISN,
+                syn.sequence_number.wrapping_add(1),
+                TcpFlags {
+                    ack: true,
+                    ..Default::default()
+                },
+                u16::MAX,
+                &[],
+                &[],
+            );
+            let open_ip = crate::packets::Ipv4Packet::create(
+                peer_v4,
+                host_v4,
+                ProtocolNumber::Tcp,
+                64,
+                &open_win,
+            );
+            test_tx.write_all(&open_ip).await.unwrap();
+            adapter.process_incoming().await.unwrap();
+
+            let payload = vec![0x33u8; 70_000];
+            adapter.queue_send(&payload, hp).unwrap();
+            adapter
+                .write_buffer_flush()
+                .await
+                .expect("oversized set_mss on IPv4 must clamp rather than fail");
+
+            let seg1 = read_v4_tcp(&mut test_rx).await;
+            let seg2 = read_v4_tcp(&mut test_rx).await;
+            assert_eq!(seg1.payload.len(), 65_495);
+            assert_eq!(seg2.payload.len(), 70_000 - 65_495);
         }
     }
 }
